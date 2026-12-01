@@ -12,13 +12,16 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 
 | | |
 | --- | --- |
-| **Gimbal** | Press-and-hold pan/tilt, Level, and Hold/Release |
-| **Lens** | Zoom 1–4× and roll |
-| **Presets** | Four saved views: click to recall, ⌥-click to save |
+| **Framing** | Three modes: **Follow me** (face tracking), **Hold shot** (stays where you point it) and **Free** (the camera moves on its own) |
+| **Gimbal** | DJI-style joystick (drag the knob; further out turns faster; double-click to straighten), **Level** (straight ahead, horizon flat), and turning between front and selfie |
+| **Lens** | Zoom 1–4× and **Tilt horizon** (roll; snaps to level when you slide back towards 0). Click a slider's name to reset it |
+| **Saved shots** | Four slots, each with a small picture of the shot. Click an empty one to save the current shot, click a saved one and the camera glides back to it (pan, tilt, zoom and horizon together, easing in and out). ⌥-click to replace, hover and click × (or right-click) to delete |
 | **Face tracking** | Follows the point between your eyes and glides there smoothly; keeps running with the menu closed |
+| **Shortcuts** | Global ⌃⌥ shortcuts that work in any app, plus `pocket3bar://` links for the Shortcuts app and Stream Deck (below) |
+| **Settings** | Joystick speed, tracking pace, live preview, open at login, open when a meeting starts, web panel (Settings at the bottom of the menu) |
 | **Live preview** | 16:9 preview with the face box and eye line |
 | **Meeting auto-open** | When Zoom, Meet, FaceTime or any other app turns the camera on, the menu pops open |
-| **Web panel** | The same controls in a browser at `http://localhost:8765` |
+| **Web panel** | The same controls in a browser at `http://localhost:8765` (Settings › Web panel), with the same joystick and arrow keys |
 
 ## Requirements
 
@@ -38,17 +41,42 @@ open ~/Applications/Pocket3Bar.app
 ```
 
 - The first time you turn on the preview or tracking, macOS asks for camera access. Allow it.
-- To start it with your Mac, tick **Open at login** in the menu.
+- To start it with your Mac, turn on **Open at login** in Settings (at the bottom of the menu).
 - Without the signing identity the app is signed ad-hoc, which works, but macOS asks for camera access again after every rebuild.
 
 ## Using it
 
 - **Before you start:** turn **ActiveTrack off on the camera**, or it will fight the Mac's tracking and any position you hold.
-- **Front / selfie:** switched on the camera itself. Moves stay on the side it's facing.
-- **Keep the body fairly upright:** if the camera body leans far forward (roughly past 45°), a move can flip it from selfie to front.
-- **Holding:** the gimbal only stays where you point it while **Holding** is on. **Release** hands framing back to the camera.
+- **Front / selfie:** **Turn to selfie / Turn to front** swings the gimbal round. Pan covers about −35° to 215° (the gimbal has a hard stop, so no full circle).
+- **Keep the body fairly upright:** if the camera body leans far forward (roughly past 45°), the camera can flip itself from selfie to front.
+- **Hold shot vs Free:** the gimbal only stays where you point it in **Hold shot**. **Free** hands framing back to the camera, which is the smoothest choice if you use the Pocket's own ActiveTrack. Pointing the camera by hand ends Follow me and holds the new shot.
+- **Pace** (Settings) sets how fast Follow me catches up with you: gentle is calmer, quick keeps up with fast moves.
 - **Portrait:** if the Pocket 3's screen is turned vertical it sends portrait video, and most apps show only its middle strip. Tracking accounts for that, but turning the screen horizontal gives meetings the full picture.
-- **Links you can call from scripts or Shortcuts:** `open pocket3bar://show` · `open pocket3bar://track` · `open pocket3bar://track-off`
+- **Keyboard shortcuts** work in any app, so you can reframe without leaving the meeting. A small note under the menu bar icon confirms each one. Turn them off in Settings.
+
+  | Keys | Does |
+  | --- | --- |
+  | ⌃⌥ ← ↑ ↓ → | Point the camera (hold the keys) |
+  | ⌃⌥⇧ ↑ / ↓ | Zoom in / out |
+  | ⌃⌥ 1–4 | Go to a saved shot |
+  | ⌃⌥⇧ 1–4 | Save the shot |
+  | ⌃⌥ T | Follow me on / off |
+  | ⌃⌥ L | Level |
+  | ⌃⌥ F | Turn round |
+  | ⌃⌥ P | Open the menu |
+
+- **Links** do the same from the Shortcuts app ("Open URLs"), a Stream Deck ("Website" action, or "System › Open" with `open pocket3bar://…`), or a script:
+
+  | Link | Does |
+  | --- | --- |
+  | `pocket3bar://shot/1` … `/4` | Go to a saved shot |
+  | `pocket3bar://save/1` … `/4` | Save the shot |
+  | `pocket3bar://follow` · `hold` · `free` | Framing mode (`toggle-follow` switches Follow me) |
+  | `pocket3bar://level` · `flip` | Level, turn round |
+  | `pocket3bar://zoom/in` · `zoom/out` · `zoom/2.5` | Zoom |
+  | `pocket3bar://show` · `settings` | Open the menu, or its settings |
+
+  `pocket3bar://track` and `track-off` still work too.
 
 ## How it works
 
@@ -66,11 +94,22 @@ Pocket3Bar (SwiftUI menu bar app)
 
 Notes on what we found about the camera, including what didn't work, are in [docs/FINDINGS.md](docs/FINDINGS.md).
 
+- **Firmware check:** none of this is documented by DJI, so on connect the server compares the camera's USB release number and control ranges with the ones Pocket3Bar was tested on. If a firmware update changed them, the menu shows a warning. Once a new firmware is tested, add it to `TESTED_FIRMWARE` in `server/server.py`.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+No camera needed: the server runs against `tests/fake_uvcctl.py`, which acts like a Pocket 3. The tests cover gimbal limits, glides, presets, the firmware check, which requests the server accepts, helper restarts, and `uvcctl`'s input checks (compiled with clang). GitHub Actions builds the app and runs them on every push.
+
 ## Repository layout
 
 ```
 app/        Pocket3Bar.swift (the whole menu bar app), Info.plist
 server/     server.py (panel server + API), panel.html (web panel), uvcctl.c (USB helper)
+tests/      test_server.py, fake_uvcctl.py (a pretend camera)
 scripts/    make-signing-identity.sh
 build.sh    builds build/Pocket3Bar.app (--install copies it to ~/Applications)
 ```

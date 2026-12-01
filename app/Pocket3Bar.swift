@@ -7,6 +7,8 @@
 
 import AppKit
 import AVFoundation
+import CoreImage
+import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
 import Vision
@@ -27,12 +29,17 @@ func debugLog(_ msg: String) {
 // MARK: - Server API
 
 struct Ranges: Decodable { let pan: [Double]; let tilt: [Double]; let zoom: [Double]; let roll: [Double] }
-struct Preset: Decodable { let pan: Double; let tilt: Double; let zoom: Double; let roll: Double }
+struct Preset: Decodable {
+    let pan: Double, tilt: Double, zoom: Double, roll: Double
+    let thumb: Int?   // version of the shot's picture, if it has one
+}
 struct CamState: Decodable {
     let pan: Double, tilt: Double, zoom: Double, roll: Double
     let hold: Bool
+    let target: [Double]?   // where the gimbal is being held, if it is
     let facing: String
     let ranges: Ranges
+    let warning: String?   // the camera differs from the one Pocket3Bar was tested with
     let presets: [String: Preset]
 }
 struct APIError: Decodable { let error: String? }
@@ -69,6 +76,11 @@ enum API {
 
 enum TrackMode { case off, on, paused }
 
+/// The three framing modes in the menu. Follow me: the Mac's face tracking aims the
+/// camera. Hold shot: the gimbal is held where it points. Free: the gimbal is released and
+/// moves on its own (the Pocket's own tracking, or by hand).
+enum Framing: Hashable { case follow, hold, free }
+
 @MainActor
 final class Model: ObservableObject {
     @Published var state: CamState?
@@ -76,23 +88,49 @@ final class Model: ObservableObject {
     @Published var serverDown = false
     @Published var trackMode: TrackMode = .off { didSet { tracker.mode = trackMode; onIconChange?() } }
     @Published var trackStatus = ""
-    @Published var pace: Double = 3 { didSet { tracker.pace = pace } }
-    @Published var speed: Double = 3
+    /// How quickly Follow me catches up with you (1 gentle … 5 quick).
+    @Published var pace = UserDefaults.standard.object(forKey: "pace") as? Double ?? 3 {
+        didSet { tracker.pace = pace; UserDefaults.standard.set(pace, forKey: "pace") }
+    }
+    /// Joystick top speed, 1 slow … 10 fast.
+    @Published var speed = UserDefaults.standard.object(forKey: "joySpeed") as? Double ?? 5 {
+        didSet { UserDefaults.standard.set(speed, forKey: "joySpeed") }
+    }
+    /// The tile action that's under way ("flip" or "level"), for its animation.
+    @Published var busy: String?
+    private var busySince = 0.0
     @Published var face: CGRect?           // normalized, top-left origin
+    @Published var thumbs: [Int: NSImage] = [:]   // pictures of the saved shots
+    private var thumbVersions: [Int: Int] = [:]
     @Published var eyes: CGPoint?          // between the eyes, normalized, top-left origin
     @Published var zoomDraft: Double?      // while dragging the zoom slider
     @Published var rollDraft: Double?
+    /// Tilt horizon snaps to 0 only on the way back: these remember where the drag was.
+    var rollLast: Double?, rollSnapped = false
+    /// After a slider is let go, keep showing its value until the camera reports it (or a
+    /// moment passes), so it doesn't jump back to the old reading and then forward again.
+    var zoomSettleBy: CFTimeInterval?, rollSettleBy: CFTimeInterval?
+    func letGo(zoom: Bool) {
+        if zoom { zoomSettleBy = CACurrentMediaTime() + 2.5 } else { rollSettleBy = CACurrentMediaTime() + 2.5 }
+    }
+    private func settleDrafts(_ s: CamState) {
+        let now = CACurrentMediaTime()
+        if let by = zoomSettleBy, let d = zoomDraft, abs(s.zoom - d) < 0.06 || now > by { zoomDraft = nil; zoomSettleBy = nil }
+        if let by = rollSettleBy, let d = rollDraft, abs(s.roll - d) < 0.5 || now > by { rollDraft = nil; rollSettleBy = nil }
+    }
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var videoProblem: String?
     @Published var previewOn = UserDefaults.standard.object(forKey: "previewOn") as? Bool ?? true {
         didSet { UserDefaults.standard.set(previewOn, forKey: "previewOn"); updateCamera() }
     }
 
-    var popoverOpen = false { didSet { updateCamera() } }
+    var popoverOpen = false { didSet { if !popoverOpen { showSettings = false }; updateCamera() } }
+    /// The menu shows its settings page in place of the controls.
+    @Published var showSettings = false { didSet { updateCamera() } }
 
     /// Run the camera while the preview is visible or tracking is on.
     func updateCamera() {
-        tracker.wantPreview = popoverOpen && previewOn
+        tracker.wantPreview = popoverOpen && previewOn && !showSettings
         tracker.wantTracking = trackMode != .off
         if tracker.wantPreview || tracker.wantTracking {
             tracker.start { [weak self] err in
@@ -106,6 +144,13 @@ final class Model: ObservableObject {
     let tracker = Tracker()
     private var moveTimer: Timer?
     private var lastServerStart = 0.0
+    private var server: Process?
+
+    /// Stop the server we started, so it stops re-sending a held gimbal position.
+    func stopServer() {
+        if let server, server.isRunning { server.terminate() }
+        server = nil
+    }
     private var lastAutoOpen = 0.0
     private var cameraWasBusy = false
     var onMeetingStart: (() -> Void)?
@@ -115,11 +160,13 @@ final class Model: ObservableObject {
 
     init() {
         tracker.model = self
+        tracker.pace = pace
         _ = tracker.previewLayer
         tracker.onProblem = { [weak self] p in Task { @MainActor in self?.videoProblem = p } }
-        Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        RunLoop.main.add(t, forMode: .common)
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkMeeting() }
         }
@@ -144,8 +191,10 @@ final class Model: ObservableObject {
     private var tickCount = 0
     func tick() {
         tickCount += 1
-        // Poll fast while the menu is open, slowly otherwise (for the icon).
-        if popoverOpen || tickCount % 5 == 0 { if moveTimer == nil { refresh() } }
+        // Poll fast during a tile action, every 0.7 s while the menu is open, slowly
+        // otherwise (for the icon).
+        if busy == nil && tickCount % 2 == 0 { return }
+        if popoverOpen || tickCount % 5 == 0 || busy != nil { if moveTimer == nil { refresh() } }
     }
 
     func refresh() { Task { await run(nil) } }
@@ -155,7 +204,10 @@ final class Model: ObservableObject {
             let data = try await API.call(path ?? "api/state", path == nil ? nil : body)
             if let s = try? JSONDecoder().decode(CamState.self, from: data) {
                 state = s
+                settleDrafts(s)
                 tracker.zoom = s.zoom
+                loadThumbs(s)
+                arrived()
             }
             error = nil
             serverDown = false
@@ -187,7 +239,9 @@ final class Model: ObservableObject {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: python)
-        p.arguments = ["-B", SERVER_DIR + "/server.py"]
+        // --parent: the server exits on its own if this app goes away, even after a crash.
+        p.arguments = ["-B", SERVER_DIR + "/server.py",
+                       "--parent", String(ProcessInfo.processInfo.processIdentifier)]
         p.currentDirectoryURL = URL(fileURLWithPath: SERVER_DIR)
         let logPath = LOG_DIR + "/Pocket3Bar-server.log"
         if !FileManager.default.fileExists(atPath: logPath) { FileManager.default.createFile(atPath: logPath, contents: nil) }
@@ -198,35 +252,165 @@ final class Model: ObservableObject {
             p.standardError = log
         }
         try? p.run()
+        server = p
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refresh() }
     }
 
+    var framing: Framing {
+        if trackMode == .on { return .follow }
+        return state?.hold == true ? .hold : .free
+    }
+
+    func setFraming(_ f: Framing) {
+        switch f {
+        case .follow:
+            setTracking(.on)
+        case .hold:
+            setTracking(.off)
+            if let s = state { post("api/goto", ["pan": s.pan, "tilt": s.tilt]) }
+        case .free:
+            setTracking(.off)
+            post("api/release")
+        }
+    }
+
     // manual control
-    func pauseTracking() { if trackMode == .on { trackMode = .paused; trackStatus = "Paused because you moved the camera." } }
+    /// Pointing the camera by hand ends Follow me; the camera then holds the new shot.
+    func pauseTracking() { if trackMode != .off { setTracking(.off) } }
 
-    func startMove(_ dx: Double, _ dy: Double) {
-        stopMove()
-        pauseTracking()
-        let step = { [weak self] in
-            guard let self else { return }
-            self.post("api/nudge", ["pan": dx * self.speed, "tilt": dy * self.speed])
+    /// Joystick: (x, y) in -1...1, right and up positive. Sends a pan/tilt speed, renewed
+    /// while the stick is held (the server eases it and stops it if it isn't renewed).
+    private var joy: (x: Double, y: Double)?
+    func joystick(_ x: Double, _ y: Double) {
+        if joy == nil {
+            pauseTracking()
+            // .common: a default-mode timer doesn't fire while the mouse button is down.
+            let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in Task { @MainActor in self?.sendJoy() } }
+            RunLoop.main.add(t, forMode: .common)
+            moveTimer = t
         }
-        step()
-        moveTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { _ in
-            Task { @MainActor in step() }
-        }
+        joy = (x, y)
+        sendJoy()
     }
-    func stopMove() { moveTimer?.invalidate(); moveTimer = nil }
+    private var lastJoySend = 0.0
+    private func sendJoy() {
+        guard let j = joy else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastJoySend > 0.08 else { return }
+        lastJoySend = now
+        // Gentle near the centre for fine framing, faster at the edge; slower when zoomed in.
+        let top = (8 + speed * 6) / max(1, state?.zoom ?? 1)
+        let curve = { (v: Double) in (v < 0 ? -1 : 1) * pow(abs(v), 1.7) * top }
+        API.send("api/glide", ["pan": curve(j.x), "tilt": curve(j.y)])
+    }
+    func joystickEnd() {
+        joy = nil
+        moveTimer?.invalidate(); moveTimer = nil
+        API.send("api/glide", ["pan": 0, "tilt": 0])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.refresh() }
+    }
 
-    func toggleHold() {
-        guard let s = state else { return }
-        if s.hold { setTracking(.off); post("api/release") }
-        else { pauseTracking(); post("api/goto", ["pan": s.pan, "tilt": s.tilt]) }
+    /// Arrow-key movement from the global shortcuts: the keys push the joystick; it stops
+    /// as soon as no arrow is physically held (checked, because a release can go unseen
+    /// when ⌃ or ⌥ is let go first).
+    private var arrows = Set<UInt16>(), arrowTimer: Timer?
+    func arrowDown(_ code: UInt16) {
+        arrows.insert(code)
+        arrowMove()
+        guard arrowTimer == nil else { return }
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in Task { @MainActor in self?.arrowMove() } }
+        RunLoop.main.add(t, forMode: .common)
+        arrowTimer = t
     }
-    func level() { pauseTracking(); post("api/level") }
+    private func arrowMove() {
+        arrows = arrows.filter { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) }
+        var x = 0.0, y = 0.0
+        for a in arrows {
+            switch Int(a) {
+            case kVK_LeftArrow: x -= 1
+            case kVK_RightArrow: x += 1
+            case kVK_UpArrow: y += 1
+            case kVK_DownArrow: y -= 1
+            default: break
+            }
+        }
+        if x == 0 && y == 0 {
+            arrowTimer?.invalidate(); arrowTimer = nil
+            if joy != nil { joystickEnd() }
+            return
+        }
+        let d = hypot(x, y) / 0.8    // 80% of a full push: quick, but still easy to stop on a shot
+        joystick(x / d, y / d)
+    }
+
+    /// Zoom in or out a step from the shortcuts or a link; returns the new zoom.
+    private var zoomAsked: (z: Double, at: Double)?
+    @discardableResult func zoomStep(_ by: Double) -> Double? {
+        guard let s = state else { return nil }
+        let now = CACurrentMediaTime()
+        let from = zoomAsked.flatMap { now - $0.at < 2 ? $0.z : nil } ?? s.zoom
+        let z = min(s.ranges.zoom[1], max(s.ranges.zoom[0], ((from + by) * 10).rounded() / 10))
+        zoomAsked = (z, now)
+        post("api/zoom", ["zoom": z])
+        return z
+    }
+
+    /// Global keyboard shortcuts (⌃⌥ …), on unless turned off in Settings.
+    @Published var hotkeysOn = UserDefaults.standard.object(forKey: "hotkeys") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(hotkeysOn, forKey: "hotkeys"); onHotkeysChange?() }
+    }
+    @Published var hotkeysTaken: [String] = []    // shortcuts another app already uses
+    var onHotkeysChange: (() -> Void)?
+
+    func recentre() { start("level"); pauseTracking(); post("api/recentre") }
+    /// Double-click on the joystick, like on the Pocket itself. Waits a moment so the
+    /// joystick's last glide reaches the server before the move.
+    func joystickDoubleTap() {
+        start("level")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.recentre() }
+    }
+    func flip() { start("flip"); pauseTracking(); post("api/flip") }
+
+    /// Mark a tile action as under way; `arrived` clears it once the camera gets there.
+    private func start(_ action: String) { busy = action; busySince = CACurrentMediaTime() }
+    private func arrived() {
+        guard busy != nil, let s = state else { return }
+        let t = CACurrentMediaTime() - busySince
+        let there = s.target.map { abs(s.pan - $0[0]) < 4 && abs(s.tilt - $0[1]) < 4 } ?? true
+        if (t > 0.8 && there) || t > 6 { busy = nil }
+    }
     func preset(_ i: Int, save: Bool) {
-        if save { post("api/preset/save", ["slot": i]) }
+        if save { saveShot(i) }
         else if state?.presets[String(i)] != nil { pauseTracking(); post("api/preset/recall", ["slot": i]) }
+    }
+    func deletePreset(_ i: Int) { post("api/preset/delete", ["slot": i]) }
+
+    /// Save the shot, then a small picture of it (the camera turns on for a moment if it's off).
+    func saveShot(_ i: Int) {
+        Task {
+            await run("api/preset/save", ["slot": i])
+            guard state?.presets[String(i)] != nil else { return }
+            tracker.snapshot { jpeg in
+                guard let jpeg else { return }
+                Task { @MainActor in
+                    await self.run("api/preset/thumb", ["slot": i, "jpeg": jpeg.base64EncodedString()])
+                }
+            }
+        }
+    }
+
+    /// Fetch a shot's picture when it's new or changed (only then: they're cached here).
+    private func loadThumbs(_ s: CamState) {
+        for i in 1...4 {
+            let v = s.presets[String(i)]?.thumb
+            guard v != thumbVersions[i] else { continue }
+            thumbVersions[i] = v
+            guard let v else { thumbs[i] = nil; continue }
+            Task {
+                let img = (try? await API.call("shots/\(i).jpg")).flatMap { NSImage(data: $0) }
+                if thumbVersions[i] == v { thumbs[i] = img }
+            }
+        }
     }
 
     func setTracking(_ m: TrackMode) {
@@ -281,6 +465,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var lastReattach = 0.0
     private var frames = 0, startedAt = 0.0
     var wantPreview = false, wantTracking = false
+    private var wantSnapshot = false
+    private var snap: ((Data?) -> Void)?, snapSkip = 0
+    private lazy var ci = CIContext(options: [.cacheIntermediates: false])
     var onProblem: ((String?) -> Void)?    // nil = video is flowing
 
     // shared with the capture queue
@@ -384,11 +571,45 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func stopIfUnused() {
         queue.async {
             if !self.wantTracking { self.glideStop(); self.face = nil; self.eyes = nil }
-            if !self.wantPreview && !self.wantTracking && self.session.isRunning {
+            if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && self.session.isRunning {
                 self.session.stopRunning()
                 debugLog("session stopped")
             }
         }
+    }
+
+    /// A small JPEG of the picture people see (the centred 16:9 crop). If the camera is off,
+    /// it's turned on for about a second and off again.
+    func snapshot(_ done: @escaping (Data?) -> Void) {
+        queue.async {
+            self.snap?(nil)
+            let running = self.session.isRunning
+            self.snap = done
+            self.snapSkip = running ? 1 : 15    // fresh start: let the exposure settle first
+            self.wantSnapshot = true
+            if !running {
+                self.start { err in if err != nil { self.queue.async { self.finishSnapshot(nil) } } }
+            }
+            self.queue.asyncAfter(deadline: .now() + 4) { if self.snap != nil { self.finishSnapshot(nil) } }
+        }
+    }
+
+    private func finishSnapshot(_ jpeg: Data?) {
+        let done = snap
+        snap = nil
+        wantSnapshot = false
+        stopIfUnused()
+        done?(jpeg)
+    }
+
+    private func jpeg(_ px: CVPixelBuffer) -> Data? {
+        let img = CIImage(cvPixelBuffer: px), e = img.extent
+        let w = min(e.width, e.height * 16 / 9), h = w * 9 / 16
+        let crop = img.cropped(to: CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h))
+        let small = crop.transformed(by: CGAffineTransform(translationX: -crop.extent.minX, y: -crop.extent.minY))
+            .applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: 320 / w, kCIInputAspectRatioKey: 1])
+        return ci.jpegRepresentation(of: small, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                     options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.7])
     }
 
     static func findPocket3() -> AVCaptureDevice? {
@@ -441,6 +662,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if frames == 1 {
             debugLog("first frame after \(String(format: "%.2f", CACurrentMediaTime() - startedAt))s")
             DispatchQueue.main.async { self.onProblem?(nil) }
+        }
+        if snap != nil, let px = CMSampleBufferGetImageBuffer(sb) {
+            if snapSkip > 0 { snapSkip -= 1 } else { finishSnapshot(jpeg(px)) }
         }
         guard wantTracking, let px = CMSampleBufferGetImageBuffer(sb) else { return }
         let now = CACurrentMediaTime()
@@ -522,10 +746,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private func step(_ now: Double) {
         guard let e = eyes, !busy, now - lastStep >= 0.1 else { return }
         let ex = Double(e.x) - 0.5, ey = Double(e.y) - EYE_Y
-        let START = 0.07, STOP = 0.025
+        let START = 0.05, STOP = 0.02
         movingX = abs(ex) > (movingX ? STOP : START)
         movingY = abs(ey) > (movingY ? STOP : START * 1.3)
-        let gain = 0.5 + pace * 0.3, vmax = 6 + pace * 6
+        let gain = 0.8 + pace * 0.45, vmax = 12 + pace * 10   // pace 3: 2.15/s, up to 42 deg/s
         let lim = { (x: Double) in max(-vmax, min(vmax, x)) }
         let vpan = movingX ? panSign * lim(ex * (spanX / zoom) * gain) : 0
         let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain) : 0
@@ -584,30 +808,111 @@ struct Preview: NSViewRepresentable {
     func updateNSView(_ v: PreviewNSView, context: Context) { v.needsLayout = true }
 }
 
-struct PressButton: View {
-    let symbol: String
-    let action: (Bool) -> Void   // true = pressed, false = released
-    @State private var down = false
+/// Tile background in the Control Center style: light, translucent, hairline edge.
+let tileFill = Color(nsColor: NSColor(name: nil) { a in
+    a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.10) : NSColor(white: 1, alpha: 0.78)
+})
+
+struct Tile: ViewModifier {
+    var radius: CGFloat = 12
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(tileFill))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+    }
+}
+extension View { func tile(_ radius: CGFloat = 12) -> some View { modifier(Tile(radius: radius)) } }
+
+/// Round joystick like the one in DJI's app: drag the knob (or press anywhere on the pad)
+/// and the camera turns that way, faster the further out you go; let go and it stops.
+struct Joystick: View {
+    @ObservedObject var m: Model
+    @State private var knob: CGSize = .zero
+    @State private var active = false
+    @State private var pressedAt: Date?
+    @State private var lastTap: Date?
+    let size: CGFloat = 120, knobSize: CGFloat = 40
+    var reach: CGFloat { (size - knobSize) / 2 - 4 }
+
     var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 13, weight: .semibold))
-            .frame(width: 38, height: 30)
-            .background(RoundedRectangle(cornerRadius: 7).fill(down ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08)))
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in if !down { down = true; action(true) } }
-                .onEnded { _ in down = false; action(false) })
+        ZStack {
+            Circle().fill(Color.primary.opacity(active ? 0.09 : 0.06))
+            Circle().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            ForEach(0..<4) { i in
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color.primary.opacity(0.35))
+                    .offset(y: -size / 2 + 13)
+                    .rotationEffect(.degrees(Double(i) * 90))
+            }
+            Circle()
+                .fill(Color(nsColor: .controlColor))
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+                .overlay(Circle().fill(Color.accentColor.opacity(active ? 0.9 : 0)).padding(13))
+                .shadow(color: .black.opacity(0.22), radius: active ? 4 : 2, y: 1)
+                .frame(width: knobSize, height: knobSize)
+                .offset(knob)
+        }
+        .frame(width: size, height: size)
+        .contentShape(Circle())
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { g in
+                if pressedAt == nil { pressedAt = Date() }
+                // Pressing on the pad moves the knob there; dragging moves it with the pointer.
+                var v = CGSize(width: g.location.x - size / 2, height: g.location.y - size / 2)
+                let d = hypot(v.width, v.height)
+                if d > reach { v = CGSize(width: v.width * reach / d, height: v.height * reach / d) }
+                active = true
+                withAnimation(.interactiveSpring(response: 0.15)) { knob = v }
+                m.joystick(Double(v.width / reach), Double(-v.height / reach))
+            }
+            .onEnded { g in
+                active = false
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) { knob = .zero }
+                m.joystickEnd()
+                // Two quick clicks straighten the camera, like double-tapping the Pocket's joystick.
+                let tap = Date().timeIntervalSince(pressedAt ?? .distantPast) < 0.3
+                    && hypot(g.translation.width, g.translation.height) < 6
+                pressedAt = nil
+                if tap, let l = lastTap, Date().timeIntervalSince(l) < 0.45 { lastTap = nil; m.joystickDoubleTap() }
+                else { lastTap = tap ? Date() : nil }
+            })
+        .help("Drag to point the camera. The further you drag, the faster it turns. Double-click to straighten it.")
     }
 }
 
-struct Section<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: Content
+/// Big two-line button with a round icon, like a Control Center module.
+struct ActionTile: View {
+    let title: String, subtitle: String, symbol: String
+    var working = false        // the camera is on its way: spin the icon
+    var workingText = ""
+    let action: () -> Void
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title.uppercased()).font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-            content
+        Button(action: action) {
+            HStack(spacing: 8) {
+                TimelineView(.animation(paused: !working)) { t in
+                    Image(systemName: symbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(working ? Color.white : Color.primary)
+                        .rotationEffect(.degrees(working ? t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.1) / 1.1 * 360 : 0))
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(working ? Color.accentColor : Color.primary.opacity(0.08)))
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    Text(working ? workingText : subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .contentShape(Rectangle())
+            .tile()
+            .scaleEffect(working ? 0.97 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: working)
         }
+        .buttonStyle(.plain)
+        .disabled(working)
     }
 }
 
@@ -615,195 +920,622 @@ struct PanelView: View {
     @ObservedObject var m: Model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Group {
+            if m.showSettings {
+                SettingsPage(m: m).transition(.move(edge: .trailing).combined(with: .opacity))
+            } else {
+                controlsPage.transition(.move(edge: .leading).combined(with: .opacity))
+            }
+        }
+        .padding(12)
+        .frame(width: 320)
+        .clipped()
+    }
+
+    var controlsPage: some View {
+        VStack(alignment: .leading, spacing: 12) {
             header
             if let s = m.state {
-                preview
-                tracking
-                Divider()
-                gimbal(s)
-                Divider()
-                lens(s)
-                Divider()
-                presets(s)
+                if m.previewOn || m.trackMode != .off { preview }
+                framing
+                tiles(s)
+                controls(s)
+                savedShots(s)
             } else {
                 Text(m.serverDown ? "Starting the panel server…" : (m.error ?? "Connecting…"))
                     .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 60)
             }
             if let e = m.error, m.state != nil {
                 Text(e).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
-            Divider()
+            if let w = m.state?.warning {
+                Label(w, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider().padding(.horizontal, 4)
             footer
         }
-        .padding(16)
-        .frame(width: 320)
     }
 
+    var connected: Bool { m.state != nil && m.error == nil }
+
     var header: some View {
-        HStack {
-            Circle().fill(m.state != nil && m.error == nil ? Color.green : Color.orange).frame(width: 8, height: 8)
-            Text("Pocket 3").font(.headline)
-            Spacer()
-            if let s = m.state {
-                Text(s.facing == "selfie" ? "Selfie" : "Front-facing").font(.caption).foregroundStyle(.secondary)
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Pocket 3").font(.system(size: 13, weight: .semibold))
+                HStack(spacing: 5) {
+                    Circle().fill(connected ? Color.green : Color.orange).frame(width: 6, height: 6)
+                    Text(statusLine).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
             }
+            Spacer()
         }
+        .padding(.horizontal, 4).padding(.top, 2)
+    }
+
+    var statusLine: String {
+        guard let s = m.state else { return m.serverDown ? "Starting…" : "Not connected" }
+        if m.error != nil { return "Not responding" }
+        return "Connected · " + (s.pan > 90 ? "selfie side" : "front")
     }
 
     var preview: some View {
+        ZStack(alignment: .bottomLeading) {
+            Color.black
+            Preview(layer: m.tracker.previewLayer)
+            GeometryReader { g in
+                if m.trackMode == .on {
+                    if let f = m.face {
+                        RoundedRectangle(cornerRadius: 6).stroke(Color.green.opacity(0.75), lineWidth: 1.5)
+                            .frame(width: f.width * g.size.width, height: f.height * g.size.height)
+                            .offset(x: f.minX * g.size.width, y: f.minY * g.size.height)
+                    }
+                }
+            }
+            if let p = m.videoProblem {
+                Text(p).font(.caption).foregroundStyle(.white).multilineTextAlignment(.center).padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            HStack(spacing: 5) {
+                Circle().fill(chipColor).frame(width: 6, height: 6)
+                Text(chipText).font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Capsule().fill(Color.black.opacity(0.45)))
+            .padding(8)
+        }
+        .frame(width: 296, height: 166)   // 16:9; the menu gives flexible views no height
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+    }
+
+    var chipText: String {
+        switch m.framing {
+        case .follow: return m.face != nil ? "Following you" : "Looking for you"
+        case .hold: return "Holding the shot"
+        case .free: return "Moving freely"
+        }
+    }
+    var chipColor: Color {
+        switch m.framing {
+        case .follow: return m.face != nil ? .green : .yellow
+        case .hold: return .blue
+        case .free: return .gray
+        }
+    }
+
+    var framing: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("PREVIEW").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                Spacer()
-                Toggle("", isOn: $m.previewOn).toggleStyle(.switch).controlSize(.mini).labelsHidden()
+            Segmented(selection: m.framing, options: [(.follow, "Follow me"), (.hold, "Hold shot"), (.free, "Free")]) {
+                m.setFraming($0)
             }
-            if m.previewOn || m.trackMode != .off {
-                ZStack(alignment: .topLeading) {
-                    Color.black
-                    Preview(layer: m.tracker.previewLayer)
-                    GeometryReader { g in
-                        if m.trackMode != .off {
-                            let c: Color = m.trackMode == .on ? .green : .orange
-                            // where the eyes are being placed: the portrait eye line
-                            Rectangle().fill(Color.white.opacity(0.35)).frame(height: 1)
-                                .offset(y: 0.38 * g.size.height)
-                            if let f = m.face {
-                                Rectangle().stroke(c.opacity(0.6), lineWidth: 1.5)
-                                    .frame(width: f.width * g.size.width, height: f.height * g.size.height)
-                                    .offset(x: f.minX * g.size.width, y: f.minY * g.size.height)
-                            }
-                            if let e = m.eyes {
-                                Circle().fill(c).frame(width: 8, height: 8)
-                                    .offset(x: e.x * g.size.width - 4, y: e.y * g.size.height - 4)
-                            }
-                        }
-                    }
-                    if let p = m.videoProblem {
-                        Text(p).font(.caption).foregroundStyle(.white).padding(8)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-                .frame(width: 288, height: 162)   // 16:9; popovers give flexible views no height
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
+            Text(framingCaption).font(.system(size: 11)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
         }
     }
 
-    var tracking: some View {
-        Section(title: "Face tracking") {
-            Button(action: { m.toggleTracking() }) {
-                Text(m.trackMode == .on ? "Tracking on" : m.trackMode == .paused ? "Tracking paused · resume" : "Tracking off")
-                    .frame(maxWidth: .infinity)
-            }
-            .controlSize(.large)
-            .tint(m.trackMode == .on ? .green : m.trackMode == .paused ? .orange : nil)
-            .buttonStyle(.borderedProminent)
-            if !m.trackStatus.isEmpty {
-                Text(m.trackStatus).font(.caption).foregroundStyle(.secondary)
-            }
-            HStack {
-                Text("Pace").font(.caption)
-                Slider(value: $m.pace, in: 1...5, step: 1)
-                Text("\(Int(m.pace))").font(.caption.monospacedDigit()).frame(width: 18)
-            }
+    var framingCaption: String {
+        switch m.framing {
+        case .follow:
+            return m.trackStatus.isEmpty || m.trackStatus == "Following your eyes."
+                ? "Your Mac watches the picture and turns the camera to keep your face centred." : m.trackStatus
+        case .hold: return "The camera stays still where you left it. Point it with the joystick."
+        case .free: return "Pocket3Bar lets go of the camera, so it moves by itself: its own ActiveTrack, or it follows how you hold it."
         }
     }
 
-    func gimbal(_ s: CamState) -> some View {
-        Section(title: "Gimbal") {
-            HStack(alignment: .top, spacing: 14) {
-                VStack(spacing: 4) {
-                    PressButton(symbol: "chevron.up") { $0 ? m.startMove(0, 1) : m.stopMove() }
-                    HStack(spacing: 4) {
-                        PressButton(symbol: "chevron.left") { $0 ? m.startMove(-1, 0) : m.stopMove() }
-                        Button(action: { m.level() }) { Text("Level").font(.caption2) }
-                            .buttonStyle(.plain).frame(width: 38, height: 30)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.05)))
-                        PressButton(symbol: "chevron.right") { $0 ? m.startMove(1, 0) : m.stopMove() }
-                    }
-                    PressButton(symbol: "chevron.down") { $0 ? m.startMove(0, -1) : m.stopMove() }
+    func tiles(_ s: CamState) -> some View {
+        HStack(spacing: 8) {
+            ActionTile(title: s.pan > 90 ? "Turn to front" : "Turn to selfie",
+                       subtitle: s.pan > 90 ? "Facing selfie" : "Facing front",
+                       symbol: "arrow.triangle.2.circlepath",
+                       working: m.busy == "flip", workingText: "Turning round…") { m.flip() }
+            ActionTile(title: "Level", subtitle: "Straight ahead",
+                       symbol: "scope",
+                       working: m.busy == "level", workingText: "Straightening…") { m.recentre() }
+        }
+    }
+
+    func controls(_ s: CamState) -> some View {
+        HStack(spacing: 12) {
+            Joystick(m: m)
+            VStack(alignment: .leading, spacing: 12) {
+                slider("Zoom", value: String(format: "%.1f×", m.zoomDraft ?? s.zoom), reset: "Click to go back to 1×",
+                       onReset: { m.zoomDraft = 1; m.letGo(zoom: true); m.post("api/zoom", ["zoom": 1]) }) {
+                    Slider(value: Binding(get: { m.zoomDraft ?? s.zoom },
+                                          set: { let z = ($0 * 10).rounded() / 10
+                                                  if z != m.zoomDraft { m.zoomDraft = z; m.post("api/zoom", ["zoom": z]) } }),
+                           in: s.ranges.zoom[0]...max(s.ranges.zoom[1], s.ranges.zoom[0] + 0.1),
+                           onEditingChanged: { if $0 { m.zoomSettleBy = nil } else { m.letGo(zoom: true) } })
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    Button(action: { m.toggleHold() }) {
-                        Text(s.hold ? "Holding" : "Released").frame(maxWidth: .infinity)
-                    }
-                    .tint(s.hold ? .accentColor : nil)
-                    .buttonStyle(.borderedProminent)
-                    Text(s.hold ? "Stays where you point it." : "Camera follows on its own.")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    HStack {
-                        Text("Step").font(.caption)
-                        Slider(value: $m.speed, in: 1...10, step: 1)
-                        Text("\(Int(m.speed))°").font(.caption.monospacedDigit()).frame(width: 24)
-                    }
-                    Text("Pan \(Int(s.pan.rounded()))°  ·  Tilt \(Int(s.tilt.rounded()))°")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                slider("Tilt horizon", value: "\(Int(m.rollDraft ?? s.roll))°", reset: "Click to level the horizon",
+                       onReset: { m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0]) }) {
+                    Slider(value: Binding(get: { m.rollDraft ?? s.roll },
+                                          set: { raw in
+                                                  // Snap to level only when coming back into ±3° from further out;
+                                                  // moving out from 0 still allows 1°, 2°, 3°.
+                                                  let pos = raw.rounded()
+                                                  let last = m.rollLast ?? (m.rollDraft ?? s.roll)
+                                                  m.rollLast = pos
+                                                  if abs(pos) <= 3 { if abs(last) > 3 { m.rollSnapped = true } }
+                                                  else { m.rollSnapped = false }
+                                                  let r = m.rollSnapped ? 0 : pos
+                                                  let was = m.rollDraft ?? s.roll
+                                                  if r != was {
+                                                      if r == 0 { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+                                                      m.rollDraft = r; m.post("api/roll", ["roll": Int(r)])
+                                                  } }),
+                           in: s.ranges.roll[0]...max(s.ranges.roll[1], s.ranges.roll[0] + 1),
+                           onEditingChanged: { editing in
+                               if editing { m.rollSettleBy = nil }
+                               else { m.letGo(zoom: false); m.rollLast = nil; m.rollSnapped = false } })
                 }
             }
+            .padding(.trailing, 8)
+        }
+        .padding(4)
+        .tile()
+    }
+
+    func slider<S: View>(_ title: String, value: String, reset: String, onReset: @escaping () -> Void,
+                         @ViewBuilder _ control: () -> S) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Button(action: onReset) {
+                HStack {
+                    Text(title).font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Text(value).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(reset)
+            control().controlSize(.small)
         }
     }
 
-    func lens(_ s: CamState) -> some View {
-        Section(title: "Lens") {
-            HStack {
-                Text("Zoom").font(.caption).frame(width: 34, alignment: .leading)
-                Slider(value: Binding(get: { m.zoomDraft ?? s.zoom },
-                                      set: { m.zoomDraft = $0; m.post("api/zoom", ["zoom": $0]) }),
-                       in: s.ranges.zoom[0]...max(s.ranges.zoom[1], s.ranges.zoom[0] + 0.1), step: 0.1,
-                       onEditingChanged: { if !$0 { m.zoomDraft = nil } })
-                Text(String(format: "%.1f×", m.zoomDraft ?? s.zoom)).font(.caption.monospacedDigit()).frame(width: 34)
-                Button("1×") { m.post("api/zoom", ["zoom": 1]) }.controlSize(.small)
-            }
-            HStack {
-                Text("Roll").font(.caption).frame(width: 34, alignment: .leading)
-                Slider(value: Binding(get: { m.rollDraft ?? s.roll },
-                                      set: { m.rollDraft = $0; m.post("api/roll", ["roll": Int($0)]) }),
-                       in: s.ranges.roll[0]...max(s.ranges.roll[1], s.ranges.roll[0] + 1), step: 1,
-                       onEditingChanged: { if !$0 { m.rollDraft = nil } })
-                Text("\(Int(m.rollDraft ?? s.roll))°").font(.caption.monospacedDigit()).frame(width: 34)
-                Button("0°") { m.post("api/roll", ["roll": 0]) }.controlSize(.small)
-            }
-        }
-    }
-
-    func presets(_ s: CamState) -> some View {
-        Section(title: "Presets") {
+    func savedShots(_ s: CamState) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Saved shots").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
             HStack(spacing: 6) {
-                ForEach(1...4, id: \.self) { i in
-                    let p = s.presets[String(i)]
-                    Button(action: { m.preset(i, save: NSEvent.modifierFlags.contains(.option)) }) {
-                        Text(p != nil ? "\(i)" : "\(i) ·").frame(maxWidth: .infinity)
-                    }
-                    .help(p.map { "Pan \(Int($0.pan))°, tilt \(Int($0.tilt))°, \($0.zoom)× · ⌥-click to overwrite" }
-                          ?? "Empty · ⌥-click to save the current view")
-                    .opacity(p != nil ? 1 : 0.55)
-                }
+                ForEach(1...4, id: \.self) { i in ShotSlot(m: m, i: i, p: s.presets[String(i)]) }
             }
-            Text("Click to recall · ⌥-click to save").font(.caption2).foregroundStyle(.secondary)
         }
     }
 
     var footer: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Open at login", isOn: Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) }))
-                Toggle("Open when a meeting starts", isOn: $m.autoOpen)
+        VStack(spacing: 0) {
+            MenuRow(title: "Settings", shortcut: "⌘,") { withAnimation(.easeInOut(duration: 0.2)) { m.showSettings = true } }
+                .keyboardShortcut(",", modifiers: .command)
+            MenuRow(title: "Quit Pocket3Bar", shortcut: "⌘Q") { NSApp.terminate(nil) }
+                .keyboardShortcut("q", modifiers: .command)
+        }
+        .padding(.horizontal, -6).padding(.bottom, -4)
+    }
+}
+
+/// Full-width segmented control in the Control Center style.
+struct Segmented<T: Hashable>: View {
+    let selection: T
+    let options: [(T, String)]
+    let onSelect: (T) -> Void
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.0) { value, label in
+                let on = value == selection
+                Button(action: { if !on { onSelect(value) } }) {
+                    Text(label)
+                        .font(.system(size: 12, weight: on ? .semibold : .regular))
+                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .contentShape(Rectangle())
+                        .background {
+                            if on {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color(nsColor: .controlColor))
+                                    .shadow(color: .black.opacity(0.15), radius: 1, y: 1)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
             }
-            .toggleStyle(.checkbox).font(.caption)
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.07)))
+        .animation(.easeOut(duration: 0.15), value: selection)
+    }
+}
+
+/// A row like a native menu item: full width, highlighted under the pointer.
+struct MenuRow: View {
+    let title: String, shortcut: String
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Text(title).font(.system(size: 13))
+                Spacer()
+                Text(shortcut).font(.system(size: 12)).foregroundStyle(hover ? Color.white.opacity(0.8) : Color.secondary)
+            }
+            .foregroundStyle(hover ? Color.white : Color.primary)
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.accentColor : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+    }
+}
+
+/// One saved-shot button. Click goes there (or saves into an empty slot), ⌥-click replaces it,
+/// the × that appears on hover deletes it, and right-click offers all three.
+struct ShotSlot: View {
+    @ObservedObject var m: Model
+    let i: Int, p: Preset?
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: { m.preset(i, save: p == nil || NSEvent.modifierFlags.contains(.option)) }) {
+            Color.clear
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .overlay {
+                    if p != nil, let img = m.thumbs[i] {
+                        Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+                            .overlay(alignment: .bottomLeading) {
+                                Text("\(i)").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Capsule().fill(.black.opacity(0.45)))
+                                    .padding(3)
+                            }
+                    } else if p != nil {
+                        Text("\(i)").font(.system(size: 12, weight: .medium))
+                    } else {
+                        Image(systemName: "plus").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+                .modifier(ShotBackground(filled: p != nil))
+        }
+        .buttonStyle(.plain)
+        .help(p.map { "Go to shot \(i): pan \(Int($0.pan))°, tilt \(Int($0.tilt))°, \(String(format: "%.1f", $0.zoom))×. ⌥-click to replace it, × to delete it." }
+              ?? "Save the current shot here")
+        .overlay(alignment: .topTrailing) {
+            if p != nil && hover {
+                Button { withAnimation(.easeOut(duration: 0.15)) { m.deletePreset(i) } } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, Color(nsColor: .systemGray))
+                        .background(Circle().fill(.white).padding(2))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 5, y: -5)
+                .help("Delete shot \(i)")
+                .transition(.opacity)
+            }
+        }
+        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
+        .contextMenu {
+            if p != nil {
+                Button("Go to shot \(i)") { m.preset(i, save: false) }
+                Button("Replace with the current shot") { m.preset(i, save: true) }
+                Divider()
+                Button("Delete shot \(i)") { m.deletePreset(i) }
+            } else {
+                Button("Save the current shot as \(i)") { m.preset(i, save: true) }
+            }
+        }
+    }
+}
+
+struct ShotBackground: ViewModifier {
+    let filled: Bool
+    func body(content: Content) -> some View {
+        if filled { content.tile(8) }
+        else { content.background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05))) }
+    }
+}
+
+/// The settings page inside the menu: Back returns to the controls.
+struct SettingsPage: View {
+    @ObservedObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button(action: back) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
+                    Text("Settings").font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                }
+                .frame(height: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .padding(.horizontal, 4)
+
+            card {
+                ends("Joystick speed", $m.speed, 1...10, "Slow", "Fast",
+                     "How fast the camera turns with the knob pushed all the way out.")
+            }
+            card {
+                ends("Follow me pace", $m.pace, 1...5, "Gentle", "Quick",
+                     "How fast the camera catches up when you move. Gentle is calmer; Quick keeps up with fast moves but can look jumpy.")
+            }
+            card {
+                VStack(spacing: 10) {
+                    toggle("Live preview in the menu", $m.previewOn)
+                    Divider()
+                    toggle("Open when a meeting starts", $m.autoOpen)
+                    Divider()
+                    toggle("Open at login", Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) }))
+                }
+            }
+            card {
+                VStack(alignment: .leading, spacing: 8) {
+                    toggle("Keyboard shortcuts everywhere", $m.hotkeysOn)
+                    if m.hotkeysOn {
+                        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
+                            ForEach(Shortcuts.help, id: \.0) { keys, what in
+                                GridRow {
+                                    Text(keys).font(.system(size: 11, weight: .medium)).monospacedDigit()
+                                    Text(what).font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        if !m.hotkeysTaken.isEmpty {
+                            Text("Already used by another app: " + m.hotkeysTaken.joined(separator: ", "))
+                                .font(.system(size: 10)).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Text("Links like pocket3bar://shot/1 do the same from the Shortcuts app or a Stream Deck.")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            card {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Web panel").font(.system(size: 12, weight: .semibold))
+                        Text("The same controls in a browser tab, with keyboard shortcuts.")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Button("Open") { NSWorkspace.shared.open(BASE) }.controlSize(.small)
+                }
+            }
+            Divider().padding(.horizontal, 4)
+            MenuRow(title: "Quit Pocket3Bar", shortcut: "⌘Q") { NSApp.terminate(nil) }
+                .keyboardShortcut("q", modifiers: .command)
+                .padding(.horizontal, -6).padding(.bottom, -4)
+        }
+    }
+
+    func back() { withAnimation(.easeInOut(duration: 0.2)) { m.showSettings = false } }
+
+    func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        content().padding(12).frame(maxWidth: .infinity, alignment: .leading).tile()
+    }
+
+    func ends(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>,
+              _ low: String, _ high: String, _ note: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 12, weight: .semibold))
+            HStack(spacing: 8) {
+                Text(low).font(.system(size: 10)).foregroundStyle(.secondary)
+                Slider(value: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = $0.rounded() }), in: range)
+                    .controlSize(.small)
+                Text(high).font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            Text(note).font(.system(size: 10)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    func toggle(_ title: String, _ on: Binding<Bool>) -> some View {
+        HStack {
+            Text(title).font(.system(size: 12))
             Spacer()
-            Button("Web panel") { NSWorkspace.shared.open(BASE) }.controlSize(.small)
-            Button("Quit") { NSApp.terminate(nil) }.controlSize(.small)
+            Toggle("", isOn: on).labelsHidden().toggleStyle(.switch).controlSize(.mini)
         }
     }
 }
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+/// SwiftUI content that reports when its size changes, so the menu can re-fit around it.
+final class SizingHostingView<Content: View>: NSHostingView<Content> {
+    var onResize: (() -> Void)?
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        onResize?()
+    }
+}
+
+/// The menu window. It replaces NSPopover, which mis-places itself when a display is
+/// arranged above the main one: it opened under the icon, then jumped ~1,600 pt up onto
+/// the other display, mostly off-screen. This one is positioned by hand (see `place`).
+final class MenuPanel: NSPanel {
+    var onCancel: (() -> Void)?
+
+    init(content: NSView) {
+        super.init(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: true)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        level = .popUpMenu
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        isReleasedWhenClosed = false
+        // Panels hide themselves when the app deactivates, before we hear about it; then the
+        // app thought the menu was still open and kept the preview camera on. We hide it.
+        hidesOnDeactivate = false
+        let radius: CGFloat = 16
+        let bg = NSVisualEffectView()
+        bg.material = .popover
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.maskImage = NSImage(size: NSSize(width: 2 * radius + 1, height: 2 * radius + 1), flipped: false) { r in
+            NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        bg.maskImage?.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        bg.maskImage?.resizingMode = .stretch
+        content.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: bg.topAnchor),
+            content.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            content.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
+        ])
+        contentView = bg
+    }
+
+    override var canBecomeKey: Bool { true }   // borderless windows can't by default
+    override func cancelOperation(_ sender: Any?) { onCancel?() }   // Esc closes it
+}
+
+// MARK: - Global shortcuts, links and the on-screen confirmation
+
+/// System-wide hotkeys through Carbon's RegisterEventHotKey, which needs no Accessibility
+/// permission. Each key fires on press and, for the arrows, on release.
+final class HotKeys {
+    struct Key { let code: Int; let mods: Int; let name: String; let down: () -> Void }
+    static var current: HotKeys?
+    private var keys: [UInt32: Key] = [:]
+    private var refs: [EventHotKeyRef] = []
+    private var handler: EventHandlerRef?
+    private(set) var taken: [String] = []
+
+    init(_ list: [Key]) {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, ev, _ in
+            var id = EventHotKeyID()
+            GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            HotKeys.current?.keys[id.id]?.down()
+            return noErr
+        }, 1, &spec, nil, &handler)
+        for (i, k) in list.enumerated() {
+            var ref: EventHotKeyRef?
+            let id = EventHotKeyID(signature: OSType(0x50335342), id: UInt32(i + 1))   // 'P3SB'
+            if RegisterEventHotKey(UInt32(k.code), UInt32(k.mods), id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
+                refs.append(ref); keys[UInt32(i + 1)] = k
+            } else if !taken.contains(k.name) { taken.append(k.name) }
+        }
+        HotKeys.current = self
+    }
+
+    func remove() {
+        refs.forEach { UnregisterEventHotKey($0) }
+        refs = []; keys = [:]
+        if let handler { RemoveEventHandler(handler) }
+        handler = nil
+        if HotKeys.current === self { HotKeys.current = nil }
+    }
+}
+
+enum Shortcuts {
+    static let ctrlOpt = controlKey | optionKey
+    /// Shown in Settings.
+    static let help: [(String, String)] = [
+        ("⌃⌥ ← ↑ ↓ →", "Point the camera (hold)"),
+        ("⌃⌥⇧ ↑ ↓", "Zoom in, out"),
+        ("⌃⌥ 1–4", "Go to a saved shot"),
+        ("⌃⌥⇧ 1–4", "Save the shot"),
+        ("⌃⌥ T", "Follow me on, off"),
+        ("⌃⌥ L", "Level"),
+        ("⌃⌥ F", "Turn round"),
+        ("⌃⌥ P", "Open this menu"),
+    ]
+}
+
+/// A small pill under the menu bar icon confirming what a shortcut, link or gesture did,
+/// since the menu is usually closed then. It ignores the mouse and fades by itself.
+final class HUD {   // main thread only
+    private var panel: NSPanel?
+    private var fade: DispatchWorkItem?
+
+    func show(_ text: String, symbol: String, below icon: NSRect?) {
+        let view = NSHostingView(rootView: HUDView(text: text, symbol: symbol))
+        let size = view.fittingSize
+        let p = panel ?? {
+            let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+            p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
+            p.level = .statusBar; p.ignoresMouseEvents = true
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            return p
+        }()
+        panel = p
+        p.contentView = view
+        // Show it on the screen being worked on (the one with the active window). Every
+        // display's menu bar has the icon at the same distance from its right edge.
+        let screen = NSScreen.main ?? NSScreen.screens[0]
+        let vf = screen.visibleFrame
+        let iconScreen = icon.flatMap { i in NSScreen.screens.first { $0.frame.intersects(i) } }
+        let midX = icon.flatMap { i in iconScreen.map { vf.maxX - ($0.frame.maxX - i.midX) } } ?? vf.midX
+        let x = min(max(midX - size.width / 2, vf.minX + 8), vf.maxX - size.width - 8)
+        p.setFrame(NSRect(x: x, y: vf.maxY - size.height - 8, width: size.width, height: size.height), display: true)
+        p.alphaValue = 1
+        p.orderFrontRegardless()
+        fade?.cancel()
+        let w = DispatchWorkItem { [weak p] in
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.35; p?.animator().alphaValue = 0 }) { p?.orderOut(nil) }
+        }
+        fade = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: w)
+    }
+}
+
+struct HUDView: View {
+    let text: String, symbol: String
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+            Text(text).font(.system(size: 13, weight: .medium)).lineLimit(1)
+        }
+        .fixedSize()
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+        .padding(1)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var item: NSStatusItem!
-    let popover = NSPopover()
+    var panel: MenuPanel!
+    var hosting: SizingHostingView<PanelView>!
+    var lastHide = 0.0
     var model: Model!
+    var hotkeys: HotKeys?
+    let hud = HUD()
 
     func applicationWillFinishLaunching(_ n: Notification) {
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleURL(_:reply:)),
@@ -816,17 +1548,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model = Model()
             model.onIconChange = { [weak self] in self?.updateIcon() }
             model.onMeetingStart = { [weak self] in self?.show() }
+            model.onHotkeysChange = { [weak self] in self?.installHotkeys() }
         }
+        installHotkeys()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
         item.button?.action = #selector(toggle)
-        popover.behavior = .transient
-        popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: PanelView(m: model))
-        NotificationCenter.default.addObserver(forName: NSPopover.didCloseNotification, object: popover, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.model.popoverOpen = false }
+        hosting = SizingHostingView(rootView: PanelView(m: model))
+        hosting.onResize = { [weak self] in
+            guard let self, let panel = self.panel, panel.isVisible else { return }   // nil while it's built
+            DispatchQueue.main.async { self.place() }
+        }
+        panel = MenuPanel(content: hosting)
+        panel.delegate = self
+        panel.onCancel = { [weak self] in   // Esc: back from settings, else close
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                if self.model.showSettings { withAnimation(.easeInOut(duration: 0.2)) { self.model.showSettings = false } }
+                else { self.hide() }
+            }
         }
         updateIcon()
+        // When the camera turns on, macOS adds its green indicator to the menu bar and the
+        // icons shift; keep the open menu under ours.
+        if let bw = item.button?.window {
+            NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: bw, queue: .main) {
+                [weak self] _ in if let self, self.panel.isVisible { self.place() }
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ n: Notification) {
+        MainActor.assumeIsolated { model?.stopServer() }
     }
 
     func updateIcon() {
@@ -843,21 +1596,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func toggle() { popover.isShown ? popover.performClose(nil) : show() }
+    @objc func toggle() {
+        if panel.isVisible { hide() }
+        // A click on the icon first takes focus from the open menu, which closes it; don't
+        // let that same click open it again.
+        else if CACurrentMediaTime() - lastHide > 0.25 { show() }
+    }
 
     func show() {
-        guard let b = item.button, !popover.isShown else { return }
+        guard !panel.isVisible else { return }
         MainActor.assumeIsolated { model.popoverOpen = true; model.refresh() }
         NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        place()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func hide() {
+        if panel.isVisible {
+            panel.orderOut(nil)
+            lastHide = CACurrentMediaTime()
+        }
+        MainActor.assumeIsolated { model.popoverOpen = false }   // always: this stops the preview camera
+    }
+
+    /// Put the menu under the icon, on the icon's display: left edge at the icon, slid left
+    /// only as far as needed to fit, never off-screen. The top stays put when the content
+    /// grows or shrinks.
+    func place() {
+        guard let b = item.button, let bw = b.window else { return }
+        let icon = bw.convertToScreen(b.convert(b.bounds, to: nil))
+        let screen = bw.screen ?? NSScreen.screens.first { $0.frame.intersects(icon) } ?? NSScreen.main!
+        let visible = screen.visibleFrame, margin: CGFloat = 6
+        let size = hosting.fittingSize
+        let top = min(icon.minY, visible.maxY) - 4
+        let height = min(size.height, top - visible.minY - margin)
+        let x = max(visible.minX + margin, min(icon.minX, visible.maxX - margin - size.width))
+        panel.setFrame(NSRect(x: x, y: top - height, width: size.width, height: height), display: true)
+    }
+
+    func windowDidResignKey(_ n: Notification) {   // clicked elsewhere
+        if (n.object as? NSWindow) === panel { hide() }
+    }
+
+    func openSettings() {
+        show()
+        MainActor.assumeIsolated { model.showSettings = true }
     }
 
     @objc func handleURL(_ e: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
         let url = e.paramDescriptor(forKeyword: keyDirectObject)?.stringValue ?? ""
-        if url.hasPrefix("pocket3bar://show") { DispatchQueue.main.async { self.show() } }
-        if url.hasPrefix("pocket3bar://track") {
-            let on = !url.hasSuffix("off")
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.model.setTracking(on ? .on : .off) } }
+        let action = url.replacingOccurrences(of: "pocket3bar://", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        DispatchQueue.main.async { self.perform(action) }
+    }
+
+    /// One place for everything a shortcut or a pocket3bar:// link can do:
+    ///   show, settings, follow, hold, free, track[/off], level, flip,
+    ///   shot/N, save/N, zoom/in, zoom/out, zoom/2.5
+    func perform(_ action: String) {
+        MainActor.assumeIsolated {
+            let parts = action.lowercased().split(separator: "/").map(String.init)
+            let m = model!
+            func say(_ t: String, _ sym: String) {
+                if !panel.isVisible { hud.show(t, symbol: sym, below: iconFrame) }
+            }
+            switch (parts.first ?? "", parts.count > 1 ? parts[1] : nil) {
+            case ("show", _): show()
+            case ("settings", _): openSettings()
+            case ("follow", _), ("track", nil), ("track", "on"):
+                m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video")
+            case ("hold", _), ("track", "off"), ("track-off", _):
+                m.setFraming(.hold); say("Holding the shot", "lock")
+            case ("free", _):
+                m.setFraming(.free); say("Moving freely", "wind")
+            case ("toggle-follow", _):
+                if m.framing == .follow { m.setFraming(.hold); say("Follow me off", "lock") }
+                else { m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video") }
+            case ("level", _): m.recentre(); say("Level", "scope")
+            case ("flip", _): m.flip(); say("Turning round", "arrow.triangle.2.circlepath")
+            case ("shot", let n?):
+                guard let i = Int(n), (1...4).contains(i) else { return }
+                if m.state?.presets[n] != nil { m.preset(i, save: false); say("Shot \(i)", "rectangle.on.rectangle") }
+                else { say("Shot \(i) is empty", "rectangle.dashed") }
+            case ("save", let n?):
+                guard let i = Int(n), (1...4).contains(i) else { return }
+                m.preset(i, save: true); say("Saved shot \(i)", "plus.rectangle.on.rectangle")
+            case ("zoom", let v?):
+                let z: Double?
+                switch v {
+                case "in": z = m.zoomStep(0.5)
+                case "out": z = m.zoomStep(-0.5)
+                default:
+                    z = Double(v).map { v in m.state.map { min($0.ranges.zoom[1], max($0.ranges.zoom[0], v)) } ?? v }
+                    if let z { m.post("api/zoom", ["zoom": z]) }
+                }
+                if let z { say(String(format: "Zoom %.1f×", z), "plus.magnifyingglass") }
+            default:
+                debugLog("unknown action: \(action)")
+            }
+        }
+    }
+
+    var iconFrame: NSRect? {
+        guard let b = item?.button, let w = b.window else { return nil }
+        return w.convertToScreen(b.convert(b.bounds, to: nil))
+    }
+
+    func installHotkeys() {
+        hotkeys?.remove(); hotkeys = nil
+        MainActor.assumeIsolated {
+            guard model.hotkeysOn else { model.hotkeysTaken = []; return }
+            let co = Shortcuts.ctrlOpt, cos = co | shiftKey
+            var keys: [HotKeys.Key] = []
+            let act = { [weak self] (a: String) in { () -> Void in DispatchQueue.main.async { self?.perform(a) } } }
+            for (i, code) in [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4].enumerated() {
+                keys.append(.init(code: code, mods: co, name: "⌃⌥\(i + 1)", down: act("shot/\(i + 1)")))
+                keys.append(.init(code: code, mods: cos, name: "⌃⌥⇧\(i + 1)", down: act("save/\(i + 1)")))
+            }
+            keys.append(.init(code: kVK_ANSI_T, mods: co, name: "⌃⌥T", down: act("toggle-follow")))
+            keys.append(.init(code: kVK_ANSI_L, mods: co, name: "⌃⌥L", down: act("level")))
+            keys.append(.init(code: kVK_ANSI_F, mods: co, name: "⌃⌥F", down: act("flip")))
+            keys.append(.init(code: kVK_ANSI_P, mods: co, name: "⌃⌥P", down: { [weak self] in DispatchQueue.main.async { self?.toggle() } }))
+            keys.append(.init(code: kVK_UpArrow, mods: cos, name: "⌃⌥⇧↑", down: act("zoom/in")))
+            keys.append(.init(code: kVK_DownArrow, mods: cos, name: "⌃⌥⇧↓", down: act("zoom/out")))
+            for (code, name) in [(kVK_LeftArrow, "←"), (kVK_RightArrow, "→"), (kVK_UpArrow, "↑"), (kVK_DownArrow, "↓")] {
+                keys.append(.init(code: code, mods: co, name: "⌃⌥" + name, down: { [weak self] in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.model.arrowDown(UInt16(code)) } }
+                }))
+            }
+            let h = HotKeys(keys)
+            hotkeys = h
+            model.hotkeysTaken = h.taken
+            if !h.taken.isEmpty { debugLog("shortcuts already taken: \(h.taken)") }
         }
     }
 }
