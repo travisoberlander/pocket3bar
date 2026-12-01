@@ -7,6 +7,8 @@
 
 import AppKit
 import AVFoundation
+import CoreImage
+import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
 import Vision
@@ -27,12 +29,17 @@ func debugLog(_ msg: String) {
 // MARK: - Server API
 
 struct Ranges: Decodable { let pan: [Double]; let tilt: [Double]; let zoom: [Double]; let roll: [Double] }
-struct Preset: Decodable { let pan: Double; let tilt: Double; let zoom: Double; let roll: Double }
+struct Preset: Decodable {
+    let pan: Double, tilt: Double, zoom: Double, roll: Double
+    let thumb: Int?   // version of the shot's picture, if it has one
+}
 struct CamState: Decodable {
     let pan: Double, tilt: Double, zoom: Double, roll: Double
     let hold: Bool
+    let target: [Double]?   // where the gimbal is being held, if it is
     let facing: String
     let ranges: Ranges
+    let warning: String?   // the camera differs from the one Pocket3Bar was tested with
     let presets: [String: Preset]
 }
 struct APIError: Decodable { let error: String? }
@@ -69,6 +76,11 @@ enum API {
 
 enum TrackMode { case off, on, paused }
 
+/// The three framing modes in the menu. Follow me: the Mac's face tracking aims the
+/// camera. Hold shot: the gimbal is held where it points. Free: the gimbal is released and
+/// moves on its own (the Pocket's own tracking, or by hand).
+enum Framing: Hashable { case follow, hold, free }
+
 @MainActor
 final class Model: ObservableObject {
     @Published var state: CamState?
@@ -76,23 +88,49 @@ final class Model: ObservableObject {
     @Published var serverDown = false
     @Published var trackMode: TrackMode = .off { didSet { tracker.mode = trackMode; onIconChange?() } }
     @Published var trackStatus = ""
-    @Published var pace: Double = 3 { didSet { tracker.pace = pace } }
-    @Published var speed: Double = 3
+    /// How quickly Follow me catches up with you (1 gentle … 5 quick).
+    @Published var pace = UserDefaults.standard.object(forKey: "pace") as? Double ?? 3 {
+        didSet { tracker.pace = pace; UserDefaults.standard.set(pace, forKey: "pace") }
+    }
+    /// Joystick top speed, 1 slow … 10 fast.
+    @Published var speed = UserDefaults.standard.object(forKey: "joySpeed") as? Double ?? 5 {
+        didSet { UserDefaults.standard.set(speed, forKey: "joySpeed") }
+    }
+    /// The tile action that's under way ("flip" or "level"), for its animation.
+    @Published var busy: String?
+    private var busySince = 0.0
     @Published var face: CGRect?           // normalized, top-left origin
+    @Published var thumbs: [Int: NSImage] = [:]   // pictures of the saved shots
+    private var thumbVersions: [Int: Int] = [:]
     @Published var eyes: CGPoint?          // between the eyes, normalized, top-left origin
     @Published var zoomDraft: Double?      // while dragging the zoom slider
     @Published var rollDraft: Double?
+    /// Tilt horizon snaps to 0 only on the way back: these remember where the drag was.
+    var rollLast: Double?, rollSnapped = false
+    /// After a slider is let go, keep showing its value until the camera reports it (or a
+    /// moment passes), so it doesn't jump back to the old reading and then forward again.
+    var zoomSettleBy: CFTimeInterval?, rollSettleBy: CFTimeInterval?
+    func letGo(zoom: Bool) {
+        if zoom { zoomSettleBy = CACurrentMediaTime() + 2.5 } else { rollSettleBy = CACurrentMediaTime() + 2.5 }
+    }
+    private func settleDrafts(_ s: CamState) {
+        let now = CACurrentMediaTime()
+        if let by = zoomSettleBy, let d = zoomDraft, abs(s.zoom - d) < 0.06 || now > by { zoomDraft = nil; zoomSettleBy = nil }
+        if let by = rollSettleBy, let d = rollDraft, abs(s.roll - d) < 0.5 || now > by { rollDraft = nil; rollSettleBy = nil }
+    }
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var videoProblem: String?
     @Published var previewOn = UserDefaults.standard.object(forKey: "previewOn") as? Bool ?? true {
         didSet { UserDefaults.standard.set(previewOn, forKey: "previewOn"); updateCamera() }
     }
 
-    var popoverOpen = false { didSet { updateCamera() } }
+    var popoverOpen = false { didSet { if !popoverOpen { showSettings = false }; updateCamera() } }
+    /// The menu shows its settings page in place of the controls.
+    @Published var showSettings = false { didSet { updateCamera() } }
 
     /// Run the camera while the preview is visible or tracking is on.
     func updateCamera() {
-        tracker.wantPreview = popoverOpen && previewOn
+        tracker.wantPreview = popoverOpen && previewOn && !showSettings
         tracker.wantTracking = trackMode != .off
         if tracker.wantPreview || tracker.wantTracking {
             tracker.start { [weak self] err in
@@ -106,20 +144,116 @@ final class Model: ObservableObject {
     let tracker = Tracker()
     private var moveTimer: Timer?
     private var lastServerStart = 0.0
+    private var server: Process?
+
+    /// Stop the server we started, so it stops re-sending a held gimbal position.
+    func stopServer() {
+        if let server, server.isRunning { server.terminate() }
+        server = nil
+    }
     private var lastAutoOpen = 0.0
     private var cameraWasBusy = false
     var onMeetingStart: (() -> Void)?
+    /// Raise an open hand and hold it still to switch Follow me on or off.
+    @Published var gesturesOn = UserDefaults.standard.object(forKey: "gestures") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(gesturesOn, forKey: "gestures")
+            tracker.gestures = gesturesOn
+            tracker.watchCall(gesturesOn && cameraWasBusy)
+        }
+    }
+    var onGesture: (() -> Void)?
+    var onOpenDebug: (() -> Void)?
+    @Published var levelling: String?
+    @Published var levelResult: String?
+
+    /// The horizon setting Find the horizon settled on; Re-centre goes back to it.
+    @Published var levelRoll = UserDefaults.standard.integer(forKey: "levelRoll") {
+        didSet { UserDefaults.standard.set(levelRoll, forKey: "levelRoll") }
+    }
+
+    /// Find the horizon and straighten it, from the room's vertical edges (door frames,
+    /// furniture, corners): unlike horizontal lines they don't slant with perspective, so
+    /// they show how far the picture is turned wherever the camera points. Zoom out and focus
+    /// far to see the most of them, look ahead and a little either side with the camera
+    /// level, take the tilt off the horizon setting, and look again until it's within half a
+    /// degree. Then put everything back as it was.
+    func findHorizon() {
+        guard levelling == nil, let s0 = state else { return }
+        let wasFollowing = trackMode == .on, wasHolding = s0.hold
+        if wasFollowing { setTracking(.off) }
+        let home = (s0.target?[0] ?? s0.pan, s0.target?[1] ?? s0.tilt), zoom0 = s0.zoom
+        levelResult = nil
+        Task { @MainActor in
+            var roll = s0.roll
+            var result = "Couldn't see enough vertical edges (door frames, furniture, corners) to tell. Try facing a part of the room with more of them."
+            levelling = "Zooming out…"
+            if zoom0 > 1.01 { await run("api/zoom", ["zoom": 1]) }
+            await run("api/focus", ["far": true])
+            // How far the picture is turned at a pan offset, and how many edges say so
+            // (two tries: the first can miss while the camera wakes).
+            @MainActor func look(_ dp: Double) async -> (deg: Double, n: Int)? {
+                await run("api/goto", ["pan": home.0 + dp, "tilt": 0])
+                try? await Task.sleep(nanoseconds: 1_200_000_000)   // get there and settle
+                for _ in 0..<2 {
+                    let t = tracker
+                    let r = await withCheckedContinuation { c in t.measureLevel(0.8) { c.resume(returning: $0) } }
+                    let leans = r.compactMap(\.lean).sorted()
+                    if leans.count >= 2 { return (leans[leans.count / 2], r.map(\.n).max() ?? 0) }
+                }
+                return nil
+            }
+            for round in 1...4 {
+                levelling = "Looking around, round \(round) of 4…"
+                var reads: [(deg: Double, n: Int)] = []
+                for dp in [0.0, -15, 15] { if let r = await look(dp) { reads.append(r) } }
+                guard !reads.isEmpty else { break }
+                // Views with more edges to go by count more.
+                let w = Double(reads.reduce(0) { $0 + $1.n })
+                let tilt = reads.reduce(0) { $0 + $1.deg * Double($1.n) } / max(1, w)
+                debugLog(String(format: "find horizon: round %d, %@ → tilt %+.2f° at setting %.0f°", round,
+                                reads.map { String(format: "%+.2f (%d edges)", $0.deg, $0.n) }.joined(separator: ", "), tilt, roll))
+                if abs(tilt) <= 0.5 {
+                    result = String(format: "Level (within %.1f°). Horizon setting %d°.", abs(tilt), Int(roll)); break
+                }
+                // A negative horizon setting raises the right side (checked on the camera:
+                // at -15° the room rises about 11° to the right), so add the lean to it.
+                let next = max(-30, min(30, (roll + tilt).rounded()))
+                if next == roll {
+                    result = String(format: "Horizon setting %d°: %.1f° off, as close as whole degrees go.", Int(roll), abs(tilt)); break
+                }
+                roll = next
+                rollDraft = roll; letGo(zoom: false)
+                await run("api/roll", ["roll": Int(roll)])
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                result = "Horizon setting \(Int(roll))°."
+            }
+            levelRoll = Int(roll)
+            await run("api/focus", ["auto": true])
+            if zoom0 > 1.01 { await run("api/zoom", ["zoom": zoom0]) }
+            await run("api/goto", ["pan": home.0, "tilt": home.1])
+            if !wasHolding { await run("api/release") }
+            if wasFollowing { setTracking(.on) }
+            levelling = nil
+            levelResult = result
+            debugLog("find horizon: " + result)
+        }
+    }
     @Published var autoOpen = UserDefaults.standard.object(forKey: "autoOpen") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoOpen, forKey: "autoOpen") }
     }
 
     init() {
         tracker.model = self
+        tracker.pace = pace
+        tracker.gestures = gesturesOn
+        tracker.onPalm = { [weak self] in Task { @MainActor in self?.onGesture?() } }
         _ = tracker.previewLayer
         tracker.onProblem = { [weak self] p in Task { @MainActor in self?.videoProblem = p } }
-        Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        RunLoop.main.add(t, forMode: .common)
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkMeeting() }
         }
@@ -130,6 +264,9 @@ final class Model: ObservableObject {
     /// `isInUseByAnotherApplication` ignores this app's own preview and tracking.
     func checkMeeting() {
         let busy = Tracker.findPocket3()?.isInUseByAnotherApplication ?? false
+        // During a call the camera is on anyway, so watching for a raised hand costs no
+        // extra light or wake-up; outside calls it's only watched while Pocket3Bar uses it.
+        if busy != cameraWasBusy { tracker.watchCall(gesturesOn && busy) }
         defer { cameraWasBusy = busy }
         guard busy, !cameraWasBusy else { return }
         debugLog("another app turned the camera on")
@@ -144,8 +281,10 @@ final class Model: ObservableObject {
     private var tickCount = 0
     func tick() {
         tickCount += 1
-        // Poll fast while the menu is open, slowly otherwise (for the icon).
-        if popoverOpen || tickCount % 5 == 0 { if moveTimer == nil { refresh() } }
+        // Poll fast during a tile action, every 0.7 s while the menu is open, slowly
+        // otherwise (for the icon).
+        if busy == nil && tickCount % 2 == 0 { return }
+        if popoverOpen || tickCount % 5 == 0 || busy != nil { if moveTimer == nil { refresh() } }
     }
 
     func refresh() { Task { await run(nil) } }
@@ -155,7 +294,10 @@ final class Model: ObservableObject {
             let data = try await API.call(path ?? "api/state", path == nil ? nil : body)
             if let s = try? JSONDecoder().decode(CamState.self, from: data) {
                 state = s
+                settleDrafts(s)
                 tracker.zoom = s.zoom
+                loadThumbs(s)
+                arrived()
             }
             error = nil
             serverDown = false
@@ -187,7 +329,9 @@ final class Model: ObservableObject {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: python)
-        p.arguments = ["-B", SERVER_DIR + "/server.py"]
+        // --parent: the server exits on its own if this app goes away, even after a crash.
+        p.arguments = ["-B", SERVER_DIR + "/server.py",
+                       "--parent", String(ProcessInfo.processInfo.processIdentifier)]
         p.currentDirectoryURL = URL(fileURLWithPath: SERVER_DIR)
         let logPath = LOG_DIR + "/Pocket3Bar-server.log"
         if !FileManager.default.fileExists(atPath: logPath) { FileManager.default.createFile(atPath: logPath, contents: nil) }
@@ -198,35 +342,166 @@ final class Model: ObservableObject {
             p.standardError = log
         }
         try? p.run()
+        server = p
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refresh() }
     }
 
+    var framing: Framing {
+        if trackMode == .on { return .follow }
+        return state?.hold == true ? .hold : .free
+    }
+
+    func setFraming(_ f: Framing) {
+        switch f {
+        case .follow:
+            setTracking(.on)
+        case .hold:
+            setTracking(.off)
+            if let s = state { post("api/goto", ["pan": s.pan, "tilt": s.tilt]) }
+        case .free:
+            setTracking(.off)
+            post("api/release")
+        }
+    }
+
     // manual control
-    func pauseTracking() { if trackMode == .on { trackMode = .paused; trackStatus = "Paused because you moved the camera." } }
+    /// Pointing the camera by hand ends Follow me; the camera then holds the new shot.
+    func pauseTracking() { if trackMode != .off { setTracking(.off) } }
 
-    func startMove(_ dx: Double, _ dy: Double) {
-        stopMove()
-        pauseTracking()
-        let step = { [weak self] in
-            guard let self else { return }
-            self.post("api/nudge", ["pan": dx * self.speed, "tilt": dy * self.speed])
+    /// Joystick: (x, y) in -1...1, right and up positive. Sends a pan/tilt speed, renewed
+    /// while the stick is held (the server eases it and stops it if it isn't renewed).
+    private var joy: (x: Double, y: Double)?
+    func joystick(_ x: Double, _ y: Double) {
+        if joy == nil {
+            pauseTracking()
+            // .common: a default-mode timer doesn't fire while the mouse button is down.
+            let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in Task { @MainActor in self?.sendJoy() } }
+            RunLoop.main.add(t, forMode: .common)
+            moveTimer = t
         }
-        step()
-        moveTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { _ in
-            Task { @MainActor in step() }
-        }
+        joy = (x, y)
+        sendJoy()
     }
-    func stopMove() { moveTimer?.invalidate(); moveTimer = nil }
+    private var lastJoySend = 0.0
+    private func sendJoy() {
+        guard let j = joy else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastJoySend > 0.08 else { return }
+        lastJoySend = now
+        // Gentle near the centre for fine framing, faster at the edge; slower when zoomed in.
+        let top = (8 + speed * 6) / max(1, state?.zoom ?? 1)
+        let curve = { (v: Double) in (v < 0 ? -1 : 1) * pow(abs(v), 1.7) * top }
+        API.send("api/glide", ["pan": curve(j.x), "tilt": curve(j.y)])
+    }
+    func joystickEnd() {
+        joy = nil
+        moveTimer?.invalidate(); moveTimer = nil
+        API.send("api/glide", ["pan": 0, "tilt": 0])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.refresh() }
+    }
 
-    func toggleHold() {
-        guard let s = state else { return }
-        if s.hold { setTracking(.off); post("api/release") }
-        else { pauseTracking(); post("api/goto", ["pan": s.pan, "tilt": s.tilt]) }
+    /// Arrow-key movement from the global shortcuts: the keys push the joystick; it stops
+    /// as soon as no arrow is physically held (checked, because a release can go unseen
+    /// when ⌃ or ⌥ is let go first).
+    private var arrows = Set<UInt16>(), arrowTimer: Timer?
+    func arrowDown(_ code: UInt16) {
+        arrows.insert(code)
+        arrowMove()
+        guard arrowTimer == nil else { return }
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in Task { @MainActor in self?.arrowMove() } }
+        RunLoop.main.add(t, forMode: .common)
+        arrowTimer = t
     }
-    func level() { pauseTracking(); post("api/level") }
+    private func arrowMove() {
+        arrows = arrows.filter { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) }
+        var x = 0.0, y = 0.0
+        for a in arrows {
+            switch Int(a) {
+            case kVK_LeftArrow: x -= 1
+            case kVK_RightArrow: x += 1
+            case kVK_UpArrow: y += 1
+            case kVK_DownArrow: y -= 1
+            default: break
+            }
+        }
+        if x == 0 && y == 0 {
+            arrowTimer?.invalidate(); arrowTimer = nil
+            if joy != nil { joystickEnd() }
+            return
+        }
+        let d = hypot(x, y) / 0.8    // 80% of a full push: quick, but still easy to stop on a shot
+        joystick(x / d, y / d)
+    }
+
+    /// Zoom in or out a step from the shortcuts or a link; returns the new zoom.
+    private var zoomAsked: (z: Double, at: Double)?
+    @discardableResult func zoomStep(_ by: Double) -> Double? {
+        guard let s = state else { return nil }
+        let now = CACurrentMediaTime()
+        let from = zoomAsked.flatMap { now - $0.at < 2 ? $0.z : nil } ?? s.zoom
+        let z = min(s.ranges.zoom[1], max(s.ranges.zoom[0], ((from + by) * 10).rounded() / 10))
+        zoomAsked = (z, now)
+        post("api/zoom", ["zoom": z])
+        return z
+    }
+
+    /// Global keyboard shortcuts (⌃⌥ …), on unless turned off in Settings.
+    @Published var hotkeysOn = UserDefaults.standard.object(forKey: "hotkeys") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(hotkeysOn, forKey: "hotkeys"); onHotkeysChange?() }
+    }
+    @Published var hotkeysTaken: [String] = []    // shortcuts another app already uses
+    var onHotkeysChange: (() -> Void)?
+
+    /// Straight ahead, camera level, horizon at the setting Find the horizon found.
+    func recentre() { start("level"); pauseTracking(); post("api/recentre", ["roll": levelRoll]) }
+    /// Double-click on the joystick, like on the Pocket itself. Waits a moment so the
+    /// joystick's last glide reaches the server before the move.
+    func joystickDoubleTap() {
+        start("level")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.recentre() }
+    }
+    func flip() { start("flip"); pauseTracking(); post("api/flip") }
+
+    /// Mark a tile action as under way; `arrived` clears it once the camera gets there.
+    private func start(_ action: String) { busy = action; busySince = CACurrentMediaTime() }
+    private func arrived() {
+        guard busy != nil, let s = state else { return }
+        let t = CACurrentMediaTime() - busySince
+        let there = s.target.map { abs(s.pan - $0[0]) < 4 && abs(s.tilt - $0[1]) < 4 } ?? true
+        if (t > 0.8 && there) || t > 6 { busy = nil }
+    }
     func preset(_ i: Int, save: Bool) {
-        if save { post("api/preset/save", ["slot": i]) }
+        if save { saveShot(i) }
         else if state?.presets[String(i)] != nil { pauseTracking(); post("api/preset/recall", ["slot": i]) }
+    }
+    func deletePreset(_ i: Int) { post("api/preset/delete", ["slot": i]) }
+
+    /// Save the shot, then a small picture of it (the camera turns on for a moment if it's off).
+    func saveShot(_ i: Int) {
+        Task {
+            await run("api/preset/save", ["slot": i])
+            guard state?.presets[String(i)] != nil else { return }
+            tracker.snapshot { jpeg in
+                guard let jpeg else { return }
+                Task { @MainActor in
+                    await self.run("api/preset/thumb", ["slot": i, "jpeg": jpeg.base64EncodedString()])
+                }
+            }
+        }
+    }
+
+    /// Fetch a shot's picture when it's new or changed (only then: they're cached here).
+    private func loadThumbs(_ s: CamState) {
+        for i in 1...4 {
+            let v = s.presets[String(i)]?.thumb
+            guard v != thumbVersions[i] else { continue }
+            thumbVersions[i] = v
+            guard let v else { thumbs[i] = nil; continue }
+            Task {
+                let img = (try? await API.call("shots/\(i).jpg")).flatMap { NSImage(data: $0) }
+                if thumbVersions[i] == v { thumbs[i] = img }
+            }
+        }
     }
 
     func setTracking(_ m: TrackMode) {
@@ -264,6 +539,94 @@ final class Model: ObservableObject {
 
 // MARK: - Face tracking (native)
 
+/// What Follow me saw in one look, for the debug window. Boxes and points are in the picture
+/// people see (0–1, top-left origin); things outside it fall outside 0–1.
+struct TrackDebug {
+    var image: CGImage?
+    var frameSize = CGSize(width: 16, height: 9), pictureSize = CGSize(width: 16, height: 9)
+    var faces: [(CGRect, Float)] = []
+    var face: CGRect?, eyes: CGPoint?
+    var bodies: [CGRect] = [], body: CGPoint?
+    var hands: [(joints: [CGPoint?], note: String, ok: Bool)] = []
+    var palmHeld = 0.0, palmNeeded = 1.0, gestures = false
+    var aim = CGPoint(x: 0.5, y: 0.38), dead = CGRect.zero
+    var ex: Double?, ey: Double?, vpan = 0.0, vtilt = 0.0
+    var state = "", following = false, mirrored = false, span = ""
+    var looks = 0.0, faceMs = 0.0, bodyMs: Double?, handMs: Double?
+    var horizon: Double?   // degrees, Vision's guess; positive = rises to the right
+    var edges: [Edge] = [], lean: Double?, leanCount = 0, edgeMs: Double?   // from vertical edges
+}
+
+final class DebugFeed: ObservableObject {
+    @Published var d = TrackDebug()
+}
+
+/// A straight edge in the picture (0–1, top-left origin).
+struct Edge { var a: CGPoint, b: CGPoint, vertical: Bool }
+
+/// Is the picture level? Measured from the room's vertical edges: door frames, furniture,
+/// corners. Horizontal lines slant with perspective (a wall seen at an angle), so they lean
+/// one way on the left and the other on the right; vertical ones stay vertical wherever the
+/// camera points, as long as it isn't tilted up or down.
+enum Level {
+    /// Vision's outlines of everything in the picture, simplified into straight pieces; keeps
+    /// the ones at least 6% of the picture's height long. 10–40 ms, so only on demand.
+    static func edges(_ pic: CIImage) -> [Edge] {
+        let req = VNDetectContoursRequest()
+        req.maximumImageDimension = 384
+        req.contrastAdjustment = 1.5
+        try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
+        guard let obs = req.results?.first else { return [] }
+        let asp = pic.extent.width / max(1, pic.extent.height)
+        var out: [Edge] = []
+        for i in 0..<min(obs.contourCount, 4000) {
+            guard let c = try? obs.contour(at: i), c.pointCount >= 8,
+                  let p = try? c.polygonApproximation(epsilon: 0.003).normalizedPoints, p.count >= 2 else { continue }
+            for j in 1..<p.count {
+                let a = CGPoint(x: CGFloat(p[j - 1].x), y: 1 - CGFloat(p[j - 1].y))
+                let b = CGPoint(x: CGFloat(p[j].x), y: 1 - CGFloat(p[j].y))
+                let dx = abs(b.x - a.x) * asp, dy = abs(b.y - a.y)
+                guard hypot(dx, dy) > 0.06 else { continue }
+                // The picture's own border isn't an edge in the room.
+                let m = 0.015
+                if (a.x < m && b.x < m) || (a.x > 1 - m && b.x > 1 - m) || (a.y < m && b.y < m) || (a.y > 1 - m && b.y > 1 - m) { continue }
+                out.append(Edge(a: a, b: b, vertical: atan2(dx, dy) < 25 * .pi / 180))
+            }
+        }
+        return out
+    }
+
+    /// How far the picture is turned, in degrees (positive = rises to the right, like
+    /// Vision's horizon), and how many vertical edges agree. Nil with fewer than 3.
+    static func tilt(_ edges: [Edge], aspect: Double) -> (deg: Double, n: Int)? {
+        // Each vertical edge's lean: its top to the left means the picture rises to the right.
+        let items: [(ang: Double, x: Double, w: Double)] = edges.filter(\.vertical).map { e in
+            let (top, bot) = e.a.y < e.b.y ? (e.a, e.b) : (e.b, e.a)
+            let dx = Double(top.x - bot.x) * aspect, up = Double(bot.y - top.y)
+            return (atan2(-dx, up) * 180 / .pi, (Double(top.x + bot.x) / 2 - 0.5) * aspect, hypot(dx, up))
+        }
+        guard items.count >= 3 else { return nil }
+        // Longer edges count more; anything far from the bulk (a slanted chair back) doesn't.
+        let sorted = items.sorted { $0.ang < $1.ang }
+        let half = sorted.reduce(0) { $0 + $1.w } / 2
+        var acc = 0.0, median = sorted[0].ang
+        for i in sorted { acc += i.w; if acc >= half { median = i.ang; break } }
+        let inl = items.filter { abs($0.ang - median) < 4 }
+        guard inl.count >= 3 else { return nil }
+        let W = inl.reduce(0) { $0 + $1.w }
+        let ma = inl.reduce(0) { $0 + $1.ang * $1.w } / W
+        // When the camera points up or down, vertical edges converge: they lean more the
+        // further they are from the middle. With edges on both sides, fit that and take the
+        // lean in the middle.
+        let mx = inl.reduce(0) { $0 + $1.x * $1.w } / W
+        let sxx = inl.reduce(0) { $0 + $1.w * ($1.x - mx) * ($1.x - mx) }
+        let sxy = inl.reduce(0) { $0 + $1.w * ($1.x - mx) * ($1.ang - ma) }
+        let bothSides = inl.contains { $0.x < -0.2 } && inl.contains { $0.x > 0.2 }
+        let deg = bothSides && sxx > 0 ? ma - (sxy / sxx) * mx : ma
+        return (deg, inl.count)
+    }
+}
+
 final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     weak var model: Model?
     let session = AVCaptureSession()
@@ -281,6 +644,36 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var lastReattach = 0.0
     private var frames = 0, startedAt = 0.0
     var wantPreview = false, wantTracking = false
+    private var wantSnapshot = false
+    // Hand gestures: an open hand, fingers up, held still for a moment.
+    var gestures = false
+    var onPalm: (() -> Void)?
+    private var inCall = false
+    private var lastHandLook = 0.0, palmSince: Double?, palmAt: CGPoint?, palmMiss = 0
+    private var palmArmed = true, lastPalm = 0.0
+    private let PALM_HOLD = 1.5
+    // Lost at the edge of the picture: keep turning that way for a moment to find them.
+    private var search: (vpan: Double, until: Double)?
+    private var lastAim = CGPoint(x: 0.5, y: 0.38), lastVpan = 0.0, sent = (pan: 0.0, tilt: 0.0)
+    private let EASE = 0.12   // s: how quickly the gimbal changes speed for the tracker
+    // Debug window: everything it found, about 12 times a second. Costs nothing when closed.
+    var debugOn = false
+    var onDebug: ((TrackDebug) -> Void)?
+    private var dbg = TrackDebug(), lastDebugLog = 0.0, lastHorizon = 0.0
+    // Measuring the horizon for "Find the horizon": readings over a second or so.
+    struct LevelRead {
+        var lean: Double?
+        var n: Int
+        var horizon: Double?
+    }
+    private var horizonReads: [LevelRead] = [], horizonFor = 0.0, horizonUntil = 0.0, lastHorizonRead = 0.0
+    private var horizonDone: (([LevelRead]) -> Void)?, horizonToken = 0, lastEdges = 0.0
+    // Where the face was last seen, for a while after: a hand in front of it hides it.
+    private var lastFaceBox: CGRect?, lastFaceAt = 0.0
+    private var crop = (left: 0.0, top: 0.0, wv: 1.0, hv: 1.0)
+
+    private var snap: ((Data?) -> Void)?, snapSkip = 0
+    private lazy var ci = CIContext(options: [.cacheIntermediates: false])
     var onProblem: ((String?) -> Void)?    // nil = video is flowing
 
     // shared with the capture queue
@@ -295,7 +688,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     // Degrees across the visible (16:9) picture, horizontally and vertically, at 1x zoom.
     private var spanX = 95.0, spanY = 53.0
     private var lastShape = ""    // smoothed midpoint between the pupils (normalized, top-left origin)
-    private var lastSeen = 0.0, lastStep = 0.0, lastUI = 0.0
+    private var lastSeen = 0.0, lastStep = 0.0, lastUI = 0.0, lastLook = 0.0
+    // When the face is turned away, the upper body keeps the pan going.
+    private var body: CGPoint?, bodySeen = 0.0, lastBodyLook = 0.0
     private var busy = false, gliding = false, movingX = false, movingY = false
     private var panSign = 1.0, badPan = 0
     private var pending: (ex: Double, t: Double)?
@@ -344,7 +739,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     /// Restart the camera if the preview or tracking still wants it.
     private func restartIfWanted(reattach: Bool, why: String) {
-        guard wantPreview || wantTracking else { return }
+        guard wantPreview || wantTracking || inCall || debugOn || horizonDone != nil else { return }
         debugLog("restarting camera: \(why)")
         start(reattach: reattach) { [weak self] err in self?.onProblem?(err) }
     }
@@ -384,11 +779,95 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func stopIfUnused() {
         queue.async {
             if !self.wantTracking { self.glideStop(); self.face = nil; self.eyes = nil }
-            if !self.wantPreview && !self.wantTracking && self.session.isRunning {
+            if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && !self.inCall && !self.debugOn
+                && self.horizonDone == nil && self.session.isRunning {
                 self.session.stopRunning()
                 debugLog("session stopped")
             }
         }
+    }
+
+    /// Keep the camera open while another app (a call) has it on, to watch for a raised hand.
+    /// Readings of how far the picture is turned (from vertical edges, and Vision's horizon
+    /// guess; degrees, positive = rises to the right) for about `secs` seconds of picture,
+    /// turning the camera on if it's off.
+    func measureLevel(_ secs: Double, _ done: @escaping ([LevelRead]) -> Void) {
+        queue.async {
+            self.horizonToken += 1
+            let token = self.horizonToken
+            self.horizonReads = []; self.horizonFor = secs; self.horizonUntil = 0
+            self.horizonDone = done
+            self.start { _ in }
+            // No pictures at all (camera gone): give up rather than wait forever.
+            self.queue.asyncAfter(deadline: .now() + secs + 5) {
+                if self.horizonToken == token { self.finishHorizon() }
+            }
+        }
+    }
+
+    private func finishHorizon() {
+        guard let done = horizonDone else { return }
+        horizonDone = nil
+        debugLog("level readings (vertical edges / horizon): " + horizonReads.map {
+            String(format: "%@ (%d) / %@", $0.lean.map { String(format: "%+.1f", $0) } ?? "–", $0.n,
+                   $0.horizon.map { String(format: "%+.1f", $0) } ?? "–")
+        }.joined(separator: ", "))
+        done(horizonReads)
+        stopIfUnused()
+    }
+
+    /// The debug window keeps the camera on and looks for everything, even with Follow me off.
+    func setDebug(_ on: Bool, _ feed: ((TrackDebug) -> Void)?) {
+        queue.async {
+            self.debugOn = on
+            self.onDebug = feed
+            self.dbg = TrackDebug()
+            debugLog(on ? "debug window open" : "debug window closed")
+            if on { self.start { _ in } } else { self.stopIfUnused() }
+        }
+    }
+
+    func watchCall(_ on: Bool) {
+        queue.async {
+            guard on != self.inCall else { return }
+            self.inCall = on
+            debugLog(on ? "watching for hand gestures during the call" : "stopped watching for gestures")
+            if on { self.start { _ in } } else { self.stopIfUnused() }
+        }
+    }
+
+    /// A small JPEG of the picture people see (the centred 16:9 crop). If the camera is off,
+    /// it's turned on for about a second and off again.
+    func snapshot(_ done: @escaping (Data?) -> Void) {
+        queue.async {
+            self.snap?(nil)
+            let running = self.session.isRunning
+            self.snap = done
+            self.snapSkip = running ? 1 : 15    // fresh start: let the exposure settle first
+            self.wantSnapshot = true
+            if !running {
+                self.start { err in if err != nil { self.queue.async { self.finishSnapshot(nil) } } }
+            }
+            self.queue.asyncAfter(deadline: .now() + 4) { if self.snap != nil { self.finishSnapshot(nil) } }
+        }
+    }
+
+    private func finishSnapshot(_ jpeg: Data?) {
+        let done = snap
+        snap = nil
+        wantSnapshot = false
+        stopIfUnused()
+        done?(jpeg)
+    }
+
+    private func jpeg(_ px: CVPixelBuffer) -> Data? {
+        let img = CIImage(cvPixelBuffer: px), e = img.extent
+        let w = min(e.width, e.height * 16 / 9), h = w * 9 / 16
+        let crop = img.cropped(to: CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h))
+        let small = crop.transformed(by: CGAffineTransform(translationX: -crop.extent.minX, y: -crop.extent.minY))
+            .applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: 320 / w, kCIInputAspectRatioKey: 1])
+        return ci.jpegRepresentation(of: small, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                     options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.7])
     }
 
     static func findPocket3() -> AVCaptureDevice? {
@@ -442,7 +921,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             debugLog("first frame after \(String(format: "%.2f", CACurrentMediaTime() - startedAt))s")
             DispatchQueue.main.async { self.onProblem?(nil) }
         }
-        guard wantTracking, let px = CMSampleBufferGetImageBuffer(sb) else { return }
+        if snap != nil, let px = CMSampleBufferGetImageBuffer(sb) {
+            if snapSkip > 0 { snapSkip -= 1 } else { finishSnapshot(jpeg(px)) }
+        }
+        guard let px = CMSampleBufferGetImageBuffer(sb) else { return }
         let now = CACurrentMediaTime()
         // The picture people see (this preview, and most meeting apps) is a centred 16:9
         // crop. When the Pocket 3 sends portrait video (screen turned vertical) that crop is
@@ -456,45 +938,244 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         spanY = (portrait ? 95.0 : 53.0) * hv
         let shape = "\(Int(bw))x\(Int(bh))"
         if shape != lastShape { lastShape = shape; debugLog("video \(shape): tracking in the centred 16:9 crop (\(Int(spanX))° × \(Int(spanY))°)") }
-        let toView = { (p: CGPoint) in CGPoint(x: (Double(p.x) - left) / wv, y: (Double(p.y) - top) / hv) }
+        crop = (left, top, wv, hv)
+        // Vision only gets that picture (in portrait video the rest is black bars, and
+        // leaving them in makes people small in what it analyses), so its answers are
+        // already in the picture's coordinates. Cropping is free until Vision reads it.
+        let vis = CGRect(x: left * bw, y: (1 - top - hv) * bh, width: wv * bw, height: hv * bh)
+        let pic = CIImage(cvPixelBuffer: px).cropped(to: vis)
+            .transformed(by: CGAffineTransform(translationX: -vis.minX, y: -vis.minY))
 
-        let req = VNDetectFaceLandmarksRequest()
-        try? VNImageRequestHandler(cvPixelBuffer: px, options: [:]).perform([req])
-        let found = (req.results ?? []).map { o -> (CGRect, CGPoint) in
-            let b = o.boundingBox  // normalized, bottom-left origin, full frame
-            let full = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
-            let o0 = toView(full.origin)
-            let rect = CGRect(x: o0.x, y: o0.y, width: full.width / wv, height: full.height / hv)
-            let eyeFull = Tracker.eyePoint(o) ?? CGPoint(x: full.midX, y: full.minY + full.height * 0.38)
-            return (rect, toView(eyeFull))
+        if horizonDone != nil {
+            if horizonUntil == 0 { horizonUntil = now + horizonFor }
+            if now - lastHorizonRead >= 0.2 {
+                lastHorizonRead = now
+                let h = VNDetectHorizonRequest()
+                try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([h])
+                let edges = Level.edges(pic)
+                let t = Level.tilt(edges, aspect: pic.extent.width / max(1, pic.extent.height))
+                horizonReads.append(LevelRead(lean: t?.deg, n: t?.n ?? 0,
+                                              horizon: h.results?.first.map { -Double($0.angle) * 180 / .pi }))
+                if debugOn { dbg.edges = edges }
+            }
+            if now >= horizonUntil { finishHorizon() }
         }
-        if let (f, e) = pick(found, now) {
-            let a = 0.35
+
+        if gestures || debugOn { lookForPalm(pic, now) }
+        guard wantTracking || debugOn else { return }
+
+        // Vision is the costly part. About 12 looks a second is plenty: the gimbal eases
+        // between speeds anyway, and it leaves the Mac (and its fans) alone.
+        let dt = now - lastLook
+        guard dt >= 0.08 else { return }
+        lastLook = now
+
+        let t0 = CACurrentMediaTime()
+        let req = VNDetectFaceLandmarksRequest()
+        try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
+        if debugOn {
+            dbg.faceMs = (CACurrentMediaTime() - t0) * 1000
+            dbg.looks = dbg.looks == 0 ? 1 / dt : dbg.looks * 0.8 + 0.2 / dt
+            dbg.faces = (req.results ?? []).map { o in
+                let b = o.boundingBox
+                return (CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height), o.confidence)
+            }
+        }
+        let found = (req.results ?? []).map { o -> (CGRect, CGPoint) in
+            let b = o.boundingBox  // normalized to the picture, bottom-left origin
+            let rect = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
+            return (rect, Tracker.eyePoint(o) ?? CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.38))
+        }
+        let seen = pick(found, now)
+        if let (f, e) = seen {
+            let a = 1 - pow(0.65, min(dt, 0.5) * 30)   // same smoothing at any look rate
             if let p = face {
                 face = CGRect(x: p.minX + (f.minX - p.minX) * a, y: p.minY + (f.minY - p.minY) * a,
                               width: p.width + (f.width - p.width) * a, height: p.height + (f.height - p.height) * a)
             } else { face = f }
             if let pe = eyes { eyes = CGPoint(x: pe.x + (e.x - pe.x) * a, y: pe.y + (e.y - pe.y) * a) } else { eyes = e }
             lastSeen = now
-        } else if now - lastSeen > 0.8 { face = nil; eyes = nil }
+            lastFaceBox = f; lastFaceAt = now
+        } else if now - lastSeen > 0.8, eyes != nil {
+            // Gone. If they left at the side, they're probably just past it: keep turning
+            // that way for a moment (at least 15°/s) to find them again.
+            if mode == .on, abs(lastAim.x - 0.5) > 0.25, lastVpan != 0 {
+                search = ((lastVpan < 0 ? -1 : 1) * max(abs(lastVpan), 15), now + 1.5)
+            }
+            face = nil; eyes = nil
+        }
 
+        // No face for a moment (looking away, or in profile): look for an upper body instead,
+        // a few times a second, and pan with it. Tilt stays put: a body says little about
+        // where the eyes are.
+        if seen == nil && (mode == .on || debugOn) && now - lastSeen > 0.3 && now - lastBodyLook >= 0.2 {
+            lastBodyLook = now
+            let t1 = CACurrentMediaTime()
+            let b = VNDetectHumanRectanglesRequest()
+            b.upperBodyOnly = true
+            try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([b])
+            if debugOn {
+                dbg.bodyMs = (CACurrentMediaTime() - t1) * 1000
+                dbg.bodies = (b.results ?? []).map { o in
+                    CGRect(x: o.boundingBox.minX, y: 1 - o.boundingBox.maxY, width: o.boundingBox.width, height: o.boundingBox.height)
+                }
+            }
+            let ref = body?.x ?? eyes?.x ?? 0.5
+            if let o = (b.results ?? []).min(by: { abs($0.boundingBox.midX - ref) < abs($1.boundingBox.midX - ref) }) {
+                let p = CGPoint(x: o.boundingBox.midX, y: 1 - o.boundingBox.maxY)
+                body = body.map { CGPoint(x: $0.x + (p.x - $0.x) * 0.5, y: p.y) } ?? p
+                bodySeen = now
+            }
+        }
+        if seen != nil || now - bodySeen > 0.6 { body = nil }
+        if seen != nil { dbg.bodies = []; dbg.bodyMs = nil }
+
+        var state: String
         if mode == .on {
-            if face != nil { checkDirection(now); step(now) } else { glideStop() }
-        } else { glideStop() }
+            if let e = eyes {
+                search = nil
+                checkDirection(now); step(now, aim: e, face: true, fresh: seen != nil)
+                state = seen != nil ? "Following your face" : "Face missed for a moment: keeping on"
+            } else if let b = body {
+                search = nil
+                step(now, aim: b, face: false, fresh: bodySeen == now)
+                state = "Face turned away: following your body"
+            } else if let s = search, now < s.until {
+                searchStep(now, s.vpan)
+                state = "Lost at the edge: looking " + ((s.vpan > 0) == (panSign > 0) ? "right" : "left")
+            } else {
+                search = nil
+                glideStop()
+                state = "No one in view: holding still"
+            }
+        } else {
+            glideStop()
+            state = mode == .paused ? "Paused while you point the camera" : "Follow me is off: only watching"
+        }
+        if debugOn {
+            // Is the picture level? Vision guesses from the lines in the room, once a second.
+            if now - lastHorizon >= 1 {
+                lastHorizon = now
+                let h = VNDetectHorizonRequest()
+                try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([h])
+                if let a = h.results?.first?.angle {
+                    // Vision's angle has the opposite sign to "rises to the right" here.
+                    let deg = -Double(a) * 180 / .pi
+                    dbg.horizon = dbg.horizon.map { $0 * 0.5 + deg * 0.5 } ?? deg
+                } else { dbg.horizon = nil }
+            }
+            // The straight edges, twice a second (Find the horizon draws its own).
+            if horizonDone == nil && now - lastEdges >= 0.5 {
+                lastEdges = now
+                let t0 = CACurrentMediaTime()
+                dbg.edges = Level.edges(pic)
+                dbg.edgeMs = (CACurrentMediaTime() - t0) * 1000
+                if let t = Level.tilt(dbg.edges, aspect: pic.extent.width / max(1, pic.extent.height)) {
+                    dbg.lean = dbg.lean.map { $0 * 0.5 + t.deg * 0.5 } ?? t.deg
+                    dbg.leanCount = t.n
+                } else { dbg.lean = nil; dbg.leanCount = 0 }
+            }
+            publishDebug(px, now, state, seen != nil)
+        }
 
         if now - lastUI > 0.1 {
             lastUI = now
-            let f = face, e = eyes, m = mode
+            let f = face, e = eyes, m = mode, b = body != nil
             DispatchQueue.main.async {
                 guard let model = self.model else { return }
                 model.face = f
                 model.eyes = e
-                if m == .on { model.trackStatus = f != nil ? "Following your eyes." : "No face in view. Holding position." }
+                if m == .on {
+                    model.trackStatus = f != nil ? "Following your eyes." : b ? "Following you (face turned away)." : "No one in view. Holding position."
+                }
             }
         }
     }
 
     private func center(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
+
+    /// Four looks a second (each takes 5–30 ms) for an open hand, clear of the face, held still
+    /// for 1.5 s. A wave moves, so saying
+    /// hello on a call doesn't count; the hand has to come down before it counts again.
+    private func lookForPalm(_ pic: CIImage, _ now: Double) {
+        guard now - lastHandLook >= 0.25 else { return }
+        lastHandLook = now
+        let t0 = CACurrentMediaTime()
+        let req = VNDetectHumanHandPoseRequest()
+        req.maximumHandCount = 2
+        try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
+        // A hand on, in front of or next to the face (chin on your palm, scratching your head)
+        // doesn't count: it has to be raised clear of it, at least half a face width away.
+        // A hand in front of the face hides it, so use where it was in the last few seconds.
+        let ref = face ?? (now - lastFaceAt < 5 ? lastFaceBox : nil)
+        let near = ref.map { $0.insetBy(dx: -$0.width * 0.5, dy: -$0.height * 0.25) }
+        let checks = (req.results ?? []).map { h -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) in
+            let c = Tracker.palmCheck(h)
+            let pts = c.joints.compactMap { $0 }
+            guard c.wrist != nil, let near, let x0 = pts.map(\.x).min(), let x1 = pts.map(\.x).max(),
+                  let y0 = pts.map(\.y).min(), let y1 = pts.map(\.y).max(),
+                  CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).intersects(near) else { return c }
+            return (nil, "too close to your face", c.joints)
+        }
+        if debugOn {
+            dbg.handMs = (CACurrentMediaTime() - t0) * 1000
+            dbg.hands = checks.map { ($0.joints, $0.note, $0.wrist != nil) }
+        }
+        guard let at = checks.compactMap({ $0.wrist }).first else {
+            palmMiss += 1
+            if palmMiss >= 2 { palmSince = nil; palmAt = nil; palmArmed = true; dbg.palmHeld = 0 }
+            return
+        }
+        palmMiss = 0
+        if let p = palmAt, hypot(at.x - p.x, at.y - p.y) < 0.08, let since = palmSince {
+            dbg.palmHeld = palmArmed ? now - since : PALM_HOLD
+            if gestures && palmArmed && now - since >= PALM_HOLD && now - lastPalm > 3 {
+                palmArmed = false
+                lastPalm = now
+                debugLog("open hand: switching Follow me")
+                onPalm?()
+            }
+        } else {
+            palmSince = now   // new, or moved: start counting again
+            palmAt = at
+            dbg.palmHeld = 0
+        }
+    }
+
+    static let handJoints: [VNHumanHandPoseObservation.JointName] = [
+        .wrist, .thumbCMC, .thumbMP, .thumbIP, .thumbTip, .indexMCP, .indexPIP, .indexDIP, .indexTip,
+        .middleMCP, .middlePIP, .middleDIP, .middleTip, .ringMCP, .ringPIP, .ringDIP, .ringTip,
+        .littleMCP, .littlePIP, .littleDIP, .littleTip]
+
+    /// Is this an open hand: four fingers straight and pointing up, close enough? (The thumb
+    /// is left out: Vision often places its joints badly when it's spread sideways.) Returns
+    /// the wrist if so, a note saying why not, and the joints for the debug window (all in
+    /// the picture's top-left coordinates).
+    static func palmCheck(_ h: VNHumanHandPoseObservation) -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) {
+        let pts = (try? h.recognizedPoints(.all)) ?? [:]
+        let joints: [CGPoint?] = handJoints.map { j in
+            pts[j].flatMap { $0.confidence > 0.2 ? CGPoint(x: $0.location.x, y: 1 - $0.location.y) : nil }
+        }
+        func pt(_ j: VNHumanHandPoseObservation.JointName) -> CGPoint? {
+            guard let p = pts[j], p.confidence > 0.2 else { return nil }
+            return CGPoint(x: p.location.x, y: 1 - p.location.y)
+        }
+        func dist(_ a: CGPoint, _ b: CGPoint) -> Double { hypot(a.x - b.x, a.y - b.y) }
+        func no(_ why: String) -> (CGPoint?, String, [CGPoint?]) { (nil, why, joints) }
+        guard let wrist = pt(.wrist) else { return no("can't see the wrist") }
+        let fingers: [(String, VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] =
+            [("index", .indexTip, .indexPIP), ("middle", .middleTip, .middlePIP),
+             ("ring", .ringTip, .ringPIP), ("little", .littleTip, .littlePIP)]
+        var reach = 0.0
+        for (name, tip, pip) in fingers {
+            guard let t = pt(tip), let m = pt(pip) else { return no("can't see the \(name) finger") }
+            guard dist(t, wrist) > dist(m, wrist) * 1.15 else { return no("\(name) finger bent") }
+            guard t.y < wrist.y - 0.02 else { return no("fingers not pointing up") }
+            reach = max(reach, dist(t, wrist))
+        }
+        guard reach > 0.08 else { return no(String(format: "too far away (size %.2f, needs 0.08)", reach)) }
+        return (wrist, "open hand", joints)
+    }
 
     /// Midpoint between the pupils (or eye outlines), in normalized top-left coordinates.
     static func eyePoint(_ o: VNFaceObservation) -> CGPoint? {
@@ -519,28 +1200,89 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     // Glide: speed proportional to how far the face is off-centre; the server eases it.
-    private func step(_ now: Double) {
-        guard let e = eyes, !busy, now - lastStep >= 0.1 else { return }
+    // `fresh` is false when this look missed: then keep going only if they were heading
+    // out of the picture, otherwise let the last speed run out (the server eases it off).
+    /// With `face` false the aim is the top of an upper body: pan only.
+    private func step(_ now: Double, aim e: CGPoint, face: Bool, fresh: Bool) {
+        guard !busy, now - lastStep >= 0.1 else { return }
         let ex = Double(e.x) - 0.5, ey = Double(e.y) - EYE_Y
-        let START = 0.07, STOP = 0.025
+        if !fresh && abs(ex) < 0.3 && abs(ey) < 0.3 { return }
+        let START = 0.05, STOP = 0.02
         movingX = abs(ex) > (movingX ? STOP : START)
-        movingY = abs(ey) > (movingY ? STOP : START * 1.3)
-        let gain = 0.5 + pace * 0.3, vmax = 6 + pace * 6
-        let lim = { (x: Double) in max(-vmax, min(vmax, x)) }
-        let vpan = movingX ? panSign * lim(ex * (spanX / zoom) * gain) : 0
-        let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain) : 0
+        movingY = face && abs(ey) > (movingY ? STOP : START * 1.3)
+        lastAim = e
+        let gain = 1.0 + pace * 0.55, vmax = 15 + pace * 12   // pace 3: 2.65/s, up to 51 deg/s
+        // Near the edge, hurry (up to 1.6x) so nobody walks out of the picture.
+        let boost = { (d: Double) in 1 + max(0, abs(d) - 0.25) * 3 }
+        let lim = { (x: Double, k: Double) in max(-vmax * k, min(vmax * k, x)) }
+        let bx = boost(ex), by = boost(ey)
+        let vpan = movingX ? panSign * lim(ex * (spanX / zoom) * gain * bx, bx) : 0
+        let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain * by, by) : 0
         if vpan == 0 && vtilt == 0 && !gliding { return }
         gliding = vpan != 0 || vtilt != 0
         lastStep = now
         busy = true
-        if vpan != 0 && pending == nil { pending = (ex, now) }
-        API.send("api/glide", ["pan": vpan, "tilt": vtilt]) { [weak self] in self?.queue.async { self?.busy = false } }
+        if face && vpan != 0 && pending == nil { pending = (ex, now) }
+        if vpan != 0 { lastVpan = vpan }
+        sent = (vpan, vtilt)
+        API.send("api/glide", ["pan": vpan, "tilt": vtilt, "ease": EASE]) { [weak self] in self?.queue.async { self?.busy = false } }
+    }
+
+    private func searchStep(_ now: Double, _ vpan: Double) {
+        guard !busy, now - lastStep >= 0.1 else { return }
+        lastStep = now
+        busy = true
+        gliding = true
+        sent = (vpan, 0)
+        API.send("api/glide", ["pan": vpan, "tilt": 0, "ease": EASE]) { [weak self] in self?.queue.async { self?.busy = false } }
     }
 
     private func glideStop() {
         guard gliding else { return }
         gliding = false; movingX = false; movingY = false
-        API.send("api/glide", ["pan": 0, "tilt": 0])
+        sent = (0, 0)
+        API.send("api/glide", ["pan": 0, "tilt": 0, "ease": EASE])
+    }
+
+    /// Hand the debug window a picture of the whole frame and what was found in it.
+    private func publishDebug(_ px: CVPixelBuffer, _ now: Double, _ state: String, _ fresh: Bool) {
+        // Only the part people see: in the Pocket's portrait format the rest is black bars.
+        let img = CIImage(cvPixelBuffer: px), e = img.extent
+        let vis = CGRect(x: crop.left * e.width, y: (1 - crop.top - crop.hv) * e.height,
+                         width: crop.wv * e.width, height: crop.hv * e.height)
+        let k = 640 / max(vis.width, vis.height)
+        dbg.image = ci.createCGImage(img.transformed(by: CGAffineTransform(scaleX: k, y: k)),
+                                     from: CGRect(x: vis.minX * k, y: vis.minY * k, width: vis.width * k, height: vis.height * k))
+        dbg.frameSize = e.size
+        dbg.pictureSize = vis.size
+        dbg.face = face
+        dbg.eyes = eyes
+        dbg.body = body
+        dbg.aim = CGPoint(x: 0.5, y: EYE_Y)
+        dbg.dead = CGRect(x: 0.45, y: EYE_Y - 0.065, width: 0.1, height: 0.13)
+        let aim = eyes ?? body
+        dbg.ex = aim.map { Double($0.x) - 0.5 }
+        dbg.ey = eyes.map { Double($0.y) - EYE_Y }
+        dbg.vpan = sent.pan; dbg.vtilt = sent.tilt
+        dbg.state = state
+        dbg.following = mode == .on
+        dbg.mirrored = panSign < 0
+        dbg.gestures = gestures
+        dbg.palmNeeded = PALM_HOLD
+        dbg.span = String(format: "%.0f° × %.0f°", spanX / zoom, spanY / zoom)
+        let d = dbg
+        DispatchQueue.main.async { self.onDebug?(d) }
+        if now - lastDebugLog > 1 {
+            lastDebugLog = now
+            debugLog(String(format: "debug: %@ | tilt from verticals %@ (%d edges, %@ ms) | horizon %@ | faces %d (%@) | box %@ | ex %@ | speed %.1f/%.1f | %.0f looks/s, face %.0f ms | hands: %@",
+                            state, d.lean.map { String(format: "%+.1f°", $0) } ?? "-", d.leanCount,
+                            d.edgeMs.map { String(format: "%.0f", $0) } ?? "-",
+                            d.horizon.map { String(format: "%+.1f°", $0) } ?? "-",
+                            d.faces.count, fresh ? "seen" : "not seen",
+                            d.face.map { String(format: "x %.2f y %.2f w %.2f h %.2f", $0.minX, $0.minY, $0.width, $0.height) } ?? "-",
+                            d.ex.map { String(format: "%+.2f", $0) } ?? "-", d.vpan, d.vtilt, d.looks, d.faceMs,
+                            d.hands.isEmpty ? "none" : d.hands.map { $0.note }.joined(separator: "; ")))
+        }
     }
 
     // If panning keeps pushing the face further off-centre, the image is mirrored.
@@ -584,30 +1326,111 @@ struct Preview: NSViewRepresentable {
     func updateNSView(_ v: PreviewNSView, context: Context) { v.needsLayout = true }
 }
 
-struct PressButton: View {
-    let symbol: String
-    let action: (Bool) -> Void   // true = pressed, false = released
-    @State private var down = false
+/// Tile background in the Control Center style: light, translucent, hairline edge.
+let tileFill = Color(nsColor: NSColor(name: nil) { a in
+    a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.10) : NSColor(white: 1, alpha: 0.78)
+})
+
+struct Tile: ViewModifier {
+    var radius: CGFloat = 12
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(tileFill))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+    }
+}
+extension View { func tile(_ radius: CGFloat = 12) -> some View { modifier(Tile(radius: radius)) } }
+
+/// Round joystick like the one in DJI's app: drag the knob (or press anywhere on the pad)
+/// and the camera turns that way, faster the further out you go; let go and it stops.
+struct Joystick: View {
+    @ObservedObject var m: Model
+    @State private var knob: CGSize = .zero
+    @State private var active = false
+    @State private var pressedAt: Date?
+    @State private var lastTap: Date?
+    let size: CGFloat = 120, knobSize: CGFloat = 40
+    var reach: CGFloat { (size - knobSize) / 2 - 4 }
+
     var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 13, weight: .semibold))
-            .frame(width: 38, height: 30)
-            .background(RoundedRectangle(cornerRadius: 7).fill(down ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08)))
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in if !down { down = true; action(true) } }
-                .onEnded { _ in down = false; action(false) })
+        ZStack {
+            Circle().fill(Color.primary.opacity(active ? 0.09 : 0.06))
+            Circle().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            ForEach(0..<4) { i in
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color.primary.opacity(0.35))
+                    .offset(y: -size / 2 + 13)
+                    .rotationEffect(.degrees(Double(i) * 90))
+            }
+            Circle()
+                .fill(Color(nsColor: .controlColor))
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+                .overlay(Circle().fill(Color.accentColor.opacity(active ? 0.9 : 0)).padding(13))
+                .shadow(color: .black.opacity(0.22), radius: active ? 4 : 2, y: 1)
+                .frame(width: knobSize, height: knobSize)
+                .offset(knob)
+        }
+        .frame(width: size, height: size)
+        .contentShape(Circle())
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { g in
+                if pressedAt == nil { pressedAt = Date() }
+                // Pressing on the pad moves the knob there; dragging moves it with the pointer.
+                var v = CGSize(width: g.location.x - size / 2, height: g.location.y - size / 2)
+                let d = hypot(v.width, v.height)
+                if d > reach { v = CGSize(width: v.width * reach / d, height: v.height * reach / d) }
+                active = true
+                withAnimation(.interactiveSpring(response: 0.15)) { knob = v }
+                m.joystick(Double(v.width / reach), Double(-v.height / reach))
+            }
+            .onEnded { g in
+                active = false
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) { knob = .zero }
+                m.joystickEnd()
+                // Two quick clicks straighten the camera, like double-tapping the Pocket's joystick.
+                let tap = Date().timeIntervalSince(pressedAt ?? .distantPast) < 0.3
+                    && hypot(g.translation.width, g.translation.height) < 6
+                pressedAt = nil
+                if tap, let l = lastTap, Date().timeIntervalSince(l) < 0.45 { lastTap = nil; m.joystickDoubleTap() }
+                else { lastTap = tap ? Date() : nil }
+            })
+        .help("Drag to point the camera. The further you drag, the faster it turns. Double-click to straighten it.")
     }
 }
 
-struct Section<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: Content
+/// Big two-line button with a round icon, like a Control Center module.
+struct ActionTile: View {
+    let title: String, subtitle: String, symbol: String
+    var working = false        // the camera is on its way: spin the icon
+    var workingText = ""
+    let action: () -> Void
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title.uppercased()).font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-            content
+        Button(action: action) {
+            HStack(spacing: 8) {
+                TimelineView(.animation(paused: !working)) { t in
+                    Image(systemName: symbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(working ? Color.white : Color.primary)
+                        .rotationEffect(.degrees(working ? t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.1) / 1.1 * 360 : 0))
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(working ? Color.accentColor : Color.primary.opacity(0.08)))
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    Text(working ? workingText : subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .contentShape(Rectangle())
+            .tile()
+            .scaleEffect(working ? 0.97 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: working)
         }
+        .buttonStyle(.plain)
+        .disabled(working)
     }
 }
 
@@ -615,195 +1438,854 @@ struct PanelView: View {
     @ObservedObject var m: Model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Group {
+            if m.showSettings {
+                SettingsPage(m: m).transition(.move(edge: .trailing).combined(with: .opacity))
+            } else {
+                controlsPage.transition(.move(edge: .leading).combined(with: .opacity))
+            }
+        }
+        .padding(12)
+        .frame(width: 320)
+        .clipped()
+    }
+
+    var controlsPage: some View {
+        VStack(alignment: .leading, spacing: 12) {
             header
             if let s = m.state {
-                preview
-                tracking
-                Divider()
-                gimbal(s)
-                Divider()
-                lens(s)
-                Divider()
-                presets(s)
+                if m.previewOn || m.trackMode != .off { preview }
+                framing
+                tiles(s)
+                controls(s)
+                savedShots(s)
             } else {
                 Text(m.serverDown ? "Starting the panel server…" : (m.error ?? "Connecting…"))
                     .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 60)
             }
             if let e = m.error, m.state != nil {
                 Text(e).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
-            Divider()
+            if let w = m.state?.warning {
+                Label(w, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider().padding(.horizontal, 4)
             footer
         }
-        .padding(16)
-        .frame(width: 320)
     }
 
+    var connected: Bool { m.state != nil && m.error == nil }
+
     var header: some View {
-        HStack {
-            Circle().fill(m.state != nil && m.error == nil ? Color.green : Color.orange).frame(width: 8, height: 8)
-            Text("Pocket 3").font(.headline)
-            Spacer()
-            if let s = m.state {
-                Text(s.facing == "selfie" ? "Selfie" : "Front-facing").font(.caption).foregroundStyle(.secondary)
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Pocket 3").font(.system(size: 13, weight: .semibold))
+                HStack(spacing: 5) {
+                    Circle().fill(connected ? Color.green : Color.orange).frame(width: 6, height: 6)
+                    Text(statusLine).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
             }
+            Spacer()
         }
+        .padding(.horizontal, 4).padding(.top, 2)
+    }
+
+    var statusLine: String {
+        guard let s = m.state else { return m.serverDown ? "Starting…" : "Not connected" }
+        if m.error != nil { return "Not responding" }
+        return "Connected · " + (s.pan > 90 ? "selfie side" : "front")
     }
 
     var preview: some View {
+        ZStack(alignment: .bottomLeading) {
+            Color.black
+            Preview(layer: m.tracker.previewLayer)
+            GeometryReader { g in
+                if m.trackMode == .on {
+                    if let f = m.face {
+                        RoundedRectangle(cornerRadius: 6).stroke(Color.green.opacity(0.75), lineWidth: 1.5)
+                            .frame(width: f.width * g.size.width, height: f.height * g.size.height)
+                            .offset(x: f.minX * g.size.width, y: f.minY * g.size.height)
+                    }
+                }
+            }
+            if let p = m.videoProblem {
+                Text(p).font(.caption).foregroundStyle(.white).multilineTextAlignment(.center).padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            HStack(spacing: 5) {
+                Circle().fill(chipColor).frame(width: 6, height: 6)
+                Text(chipText).font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Capsule().fill(Color.black.opacity(0.45)))
+            .padding(8)
+        }
+        .frame(width: 296, height: 166)   // 16:9; the menu gives flexible views no height
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+    }
+
+    var chipText: String {
+        switch m.framing {
+        case .follow: return m.face != nil ? "Following you" : "Looking for you"
+        case .hold: return "Holding the shot"
+        case .free: return "Moving freely"
+        }
+    }
+    var chipColor: Color {
+        switch m.framing {
+        case .follow: return m.face != nil ? .green : .yellow
+        case .hold: return .blue
+        case .free: return .gray
+        }
+    }
+
+    var framing: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("PREVIEW").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                Spacer()
-                Toggle("", isOn: $m.previewOn).toggleStyle(.switch).controlSize(.mini).labelsHidden()
+            Segmented(selection: m.framing, options: [(.follow, "Follow me"), (.hold, "Hold shot"), (.free, "Free")]) {
+                m.setFraming($0)
             }
-            if m.previewOn || m.trackMode != .off {
-                ZStack(alignment: .topLeading) {
-                    Color.black
-                    Preview(layer: m.tracker.previewLayer)
-                    GeometryReader { g in
-                        if m.trackMode != .off {
-                            let c: Color = m.trackMode == .on ? .green : .orange
-                            // where the eyes are being placed: the portrait eye line
-                            Rectangle().fill(Color.white.opacity(0.35)).frame(height: 1)
-                                .offset(y: 0.38 * g.size.height)
-                            if let f = m.face {
-                                Rectangle().stroke(c.opacity(0.6), lineWidth: 1.5)
-                                    .frame(width: f.width * g.size.width, height: f.height * g.size.height)
-                                    .offset(x: f.minX * g.size.width, y: f.minY * g.size.height)
-                            }
-                            if let e = m.eyes {
-                                Circle().fill(c).frame(width: 8, height: 8)
-                                    .offset(x: e.x * g.size.width - 4, y: e.y * g.size.height - 4)
-                            }
-                        }
-                    }
-                    if let p = m.videoProblem {
-                        Text(p).font(.caption).foregroundStyle(.white).padding(8)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-                .frame(width: 288, height: 162)   // 16:9; popovers give flexible views no height
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
+            Text(framingCaption).font(.system(size: 11)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
         }
     }
 
-    var tracking: some View {
-        Section(title: "Face tracking") {
-            Button(action: { m.toggleTracking() }) {
-                Text(m.trackMode == .on ? "Tracking on" : m.trackMode == .paused ? "Tracking paused · resume" : "Tracking off")
-                    .frame(maxWidth: .infinity)
-            }
-            .controlSize(.large)
-            .tint(m.trackMode == .on ? .green : m.trackMode == .paused ? .orange : nil)
-            .buttonStyle(.borderedProminent)
-            if !m.trackStatus.isEmpty {
-                Text(m.trackStatus).font(.caption).foregroundStyle(.secondary)
-            }
-            HStack {
-                Text("Pace").font(.caption)
-                Slider(value: $m.pace, in: 1...5, step: 1)
-                Text("\(Int(m.pace))").font(.caption.monospacedDigit()).frame(width: 18)
-            }
+    var framingCaption: String {
+        switch m.framing {
+        case .follow:
+            return m.trackStatus.isEmpty || m.trackStatus == "Following your eyes."
+                ? "Your Mac watches the picture and turns the camera to keep your face centred." : m.trackStatus
+        case .hold: return "The camera stays still where you left it. Point it with the joystick."
+        case .free: return "Pocket3Bar lets go of the camera, so it moves by itself: its own ActiveTrack, or it follows how you hold it."
         }
     }
 
-    func gimbal(_ s: CamState) -> some View {
-        Section(title: "Gimbal") {
-            HStack(alignment: .top, spacing: 14) {
-                VStack(spacing: 4) {
-                    PressButton(symbol: "chevron.up") { $0 ? m.startMove(0, 1) : m.stopMove() }
-                    HStack(spacing: 4) {
-                        PressButton(symbol: "chevron.left") { $0 ? m.startMove(-1, 0) : m.stopMove() }
-                        Button(action: { m.level() }) { Text("Level").font(.caption2) }
-                            .buttonStyle(.plain).frame(width: 38, height: 30)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.05)))
-                        PressButton(symbol: "chevron.right") { $0 ? m.startMove(1, 0) : m.stopMove() }
-                    }
-                    PressButton(symbol: "chevron.down") { $0 ? m.startMove(0, -1) : m.stopMove() }
+    func tiles(_ s: CamState) -> some View {
+        HStack(spacing: 8) {
+            ActionTile(title: s.pan > 90 ? "Turn to front" : "Turn to selfie",
+                       subtitle: s.pan > 90 ? "Facing selfie" : "Facing front",
+                       symbol: "arrow.triangle.2.circlepath",
+                       working: m.busy == "flip", workingText: "Turning round…") { m.flip() }
+            ActionTile(title: "Level", subtitle: "Straight ahead",
+                       symbol: "scope",
+                       working: m.busy == "level", workingText: "Straightening…") { m.recentre() }
+        }
+    }
+
+    func controls(_ s: CamState) -> some View {
+        HStack(spacing: 12) {
+            Joystick(m: m)
+            VStack(alignment: .leading, spacing: 12) {
+                slider("Zoom", value: String(format: "%.1f×", m.zoomDraft ?? s.zoom), reset: "Click to go back to 1×",
+                       onReset: { m.zoomDraft = 1; m.letGo(zoom: true); m.post("api/zoom", ["zoom": 1]) }) {
+                    Slider(value: Binding(get: { m.zoomDraft ?? s.zoom },
+                                          set: { let z = ($0 * 10).rounded() / 10
+                                                  if z != m.zoomDraft { m.zoomDraft = z; m.post("api/zoom", ["zoom": z]) } }),
+                           in: s.ranges.zoom[0]...max(s.ranges.zoom[1], s.ranges.zoom[0] + 0.1),
+                           onEditingChanged: { if $0 { m.zoomSettleBy = nil } else { m.letGo(zoom: true) } })
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    Button(action: { m.toggleHold() }) {
-                        Text(s.hold ? "Holding" : "Released").frame(maxWidth: .infinity)
-                    }
-                    .tint(s.hold ? .accentColor : nil)
-                    .buttonStyle(.borderedProminent)
-                    Text(s.hold ? "Stays where you point it." : "Camera follows on its own.")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    HStack {
-                        Text("Step").font(.caption)
-                        Slider(value: $m.speed, in: 1...10, step: 1)
-                        Text("\(Int(m.speed))°").font(.caption.monospacedDigit()).frame(width: 24)
-                    }
-                    Text("Pan \(Int(s.pan.rounded()))°  ·  Tilt \(Int(s.tilt.rounded()))°")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                slider("Tilt horizon", value: "\(Int(m.rollDraft ?? s.roll))°", reset: "Click to level the horizon",
+                       onReset: { m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0]) }) {
+                    Slider(value: Binding(get: { m.rollDraft ?? s.roll },
+                                          set: { raw in
+                                                  // Coming back towards level, ±1° snaps to 0 (with a tick), so
+                                                  // it's easy to land on. Every other value, 1° included when
+                                                  // moving out from 0, can still be set.
+                                                  let pos = raw.rounded()
+                                                  let last = m.rollLast ?? (m.rollDraft ?? s.roll)
+                                                  m.rollLast = pos
+                                                  if abs(pos) <= 1 { if abs(last) > 1 { m.rollSnapped = true } }
+                                                  else { m.rollSnapped = false }
+                                                  let r = m.rollSnapped ? 0 : pos
+                                                  let was = m.rollDraft ?? s.roll
+                                                  if r != was {
+                                                      if r == 0 { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+                                                      m.rollDraft = r; m.post("api/roll", ["roll": Int(r)])
+                                                  } }),
+                           in: s.ranges.roll[0]...max(s.ranges.roll[1], s.ranges.roll[0] + 1),
+                           onEditingChanged: { editing in
+                               if editing { m.rollSettleBy = nil }
+                               else { m.letGo(zoom: false); m.rollLast = nil; m.rollSnapped = false } })
                 }
             }
+            .padding(.trailing, 8)
+        }
+        .padding(4)
+        .tile()
+    }
+
+    func slider<S: View>(_ title: String, value: String, reset: String, onReset: @escaping () -> Void,
+                         @ViewBuilder _ control: () -> S) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Button(action: onReset) {
+                HStack {
+                    Text(title).font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Text(value).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(reset)
+            control().controlSize(.small)
         }
     }
 
-    func lens(_ s: CamState) -> some View {
-        Section(title: "Lens") {
-            HStack {
-                Text("Zoom").font(.caption).frame(width: 34, alignment: .leading)
-                Slider(value: Binding(get: { m.zoomDraft ?? s.zoom },
-                                      set: { m.zoomDraft = $0; m.post("api/zoom", ["zoom": $0]) }),
-                       in: s.ranges.zoom[0]...max(s.ranges.zoom[1], s.ranges.zoom[0] + 0.1), step: 0.1,
-                       onEditingChanged: { if !$0 { m.zoomDraft = nil } })
-                Text(String(format: "%.1f×", m.zoomDraft ?? s.zoom)).font(.caption.monospacedDigit()).frame(width: 34)
-                Button("1×") { m.post("api/zoom", ["zoom": 1]) }.controlSize(.small)
-            }
-            HStack {
-                Text("Roll").font(.caption).frame(width: 34, alignment: .leading)
-                Slider(value: Binding(get: { m.rollDraft ?? s.roll },
-                                      set: { m.rollDraft = $0; m.post("api/roll", ["roll": Int($0)]) }),
-                       in: s.ranges.roll[0]...max(s.ranges.roll[1], s.ranges.roll[0] + 1), step: 1,
-                       onEditingChanged: { if !$0 { m.rollDraft = nil } })
-                Text("\(Int(m.rollDraft ?? s.roll))°").font(.caption.monospacedDigit()).frame(width: 34)
-                Button("0°") { m.post("api/roll", ["roll": 0]) }.controlSize(.small)
-            }
-        }
-    }
-
-    func presets(_ s: CamState) -> some View {
-        Section(title: "Presets") {
+    func savedShots(_ s: CamState) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Saved shots").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
             HStack(spacing: 6) {
-                ForEach(1...4, id: \.self) { i in
-                    let p = s.presets[String(i)]
-                    Button(action: { m.preset(i, save: NSEvent.modifierFlags.contains(.option)) }) {
-                        Text(p != nil ? "\(i)" : "\(i) ·").frame(maxWidth: .infinity)
-                    }
-                    .help(p.map { "Pan \(Int($0.pan))°, tilt \(Int($0.tilt))°, \($0.zoom)× · ⌥-click to overwrite" }
-                          ?? "Empty · ⌥-click to save the current view")
-                    .opacity(p != nil ? 1 : 0.55)
-                }
+                ForEach(1...4, id: \.self) { i in ShotSlot(m: m, i: i, p: s.presets[String(i)]) }
             }
-            Text("Click to recall · ⌥-click to save").font(.caption2).foregroundStyle(.secondary)
+            if s.presets.isEmpty {
+                Text("A shot remembers where the camera points, its zoom and horizon. Click + to save the one you have now; click it later and the camera goes back there.")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
+            }
         }
     }
 
     var footer: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Open at login", isOn: Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) }))
-                Toggle("Open when a meeting starts", isOn: $m.autoOpen)
+        VStack(spacing: 0) {
+            MenuRow(title: "Settings", shortcut: "⌘,") { withAnimation(.easeInOut(duration: 0.2)) { m.showSettings = true } }
+                .keyboardShortcut(",", modifiers: .command)
+            MenuRow(title: "Quit Pocket3Bar", shortcut: "⌘Q") { NSApp.terminate(nil) }
+                .keyboardShortcut("q", modifiers: .command)
+        }
+        .padding(.horizontal, -6).padding(.bottom, -4)
+    }
+}
+
+/// Full-width segmented control in the Control Center style.
+struct Segmented<T: Hashable>: View {
+    let selection: T
+    let options: [(T, String)]
+    let onSelect: (T) -> Void
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.0) { value, label in
+                let on = value == selection
+                Button(action: { if !on { onSelect(value) } }) {
+                    Text(label)
+                        .font(.system(size: 12, weight: on ? .semibold : .regular))
+                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .contentShape(Rectangle())
+                        .background {
+                            if on {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color(nsColor: .controlColor))
+                                    .shadow(color: .black.opacity(0.15), radius: 1, y: 1)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
             }
-            .toggleStyle(.checkbox).font(.caption)
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.07)))
+        .animation(.easeOut(duration: 0.15), value: selection)
+    }
+}
+
+/// A row like a native menu item: full width, highlighted under the pointer.
+struct MenuRow: View {
+    let title: String, shortcut: String
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Text(title).font(.system(size: 13))
+                Spacer()
+                Text(shortcut).font(.system(size: 12)).foregroundStyle(hover ? Color.white.opacity(0.8) : Color.secondary)
+            }
+            .foregroundStyle(hover ? Color.white : Color.primary)
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.accentColor : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+    }
+}
+
+/// One saved-shot button. Click goes there (or saves into an empty slot), ⌥-click replaces it,
+/// the × that appears on hover deletes it, and right-click offers all three.
+struct ShotSlot: View {
+    @ObservedObject var m: Model
+    let i: Int, p: Preset?
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: { m.preset(i, save: p == nil || NSEvent.modifierFlags.contains(.option)) }) {
+            Color.clear
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .overlay {
+                    if p != nil, let img = m.thumbs[i] {
+                        Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+                            .overlay(alignment: .bottomLeading) {
+                                Text("\(i)").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Capsule().fill(.black.opacity(0.45)))
+                                    .padding(3)
+                            }
+                    } else if p != nil {
+                        Text("\(i)").font(.system(size: 12, weight: .medium))
+                    } else {
+                        Image(systemName: "plus").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+                .modifier(ShotBackground(filled: p != nil))
+        }
+        .buttonStyle(.plain)
+        .help(p.map { "Go to shot \(i): pan \(Int($0.pan))°, tilt \(Int($0.tilt))°, \(String(format: "%.1f", $0.zoom))×. ⌥-click to replace it, × to delete it." }
+              ?? "Save the current shot here")
+        .overlay(alignment: .topTrailing) {
+            if p != nil && hover {
+                Button { withAnimation(.easeOut(duration: 0.15)) { m.deletePreset(i) } } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, Color(nsColor: .systemGray))
+                        .background(Circle().fill(.white).padding(2))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 5, y: -5)
+                .help("Delete shot \(i)")
+                .transition(.opacity)
+            }
+        }
+        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
+        .contextMenu {
+            if p != nil {
+                Button("Go to shot \(i)") { m.preset(i, save: false) }
+                Button("Replace with the current shot") { m.preset(i, save: true) }
+                Divider()
+                Button("Delete shot \(i)") { m.deletePreset(i) }
+            } else {
+                Button("Save the current shot as \(i)") { m.preset(i, save: true) }
+            }
+        }
+    }
+}
+
+struct ShotBackground: ViewModifier {
+    let filled: Bool
+    func body(content: Content) -> some View {
+        if filled { content.tile(8) }
+        else { content.background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05))) }
+    }
+}
+
+/// The settings page inside the menu: Back returns to the controls.
+struct SettingsPage: View {
+    @ObservedObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button(action: back) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
+                    Text("Settings").font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                }
+                .frame(height: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .padding(.horizontal, 4)
+
+            card {
+                ends("Joystick speed", $m.speed, 1...10, "Slow", "Fast",
+                     "How fast the camera turns with the knob pushed all the way out.")
+            }
+            card {
+                VStack(alignment: .leading, spacing: 8) {
+                    ends("Follow me pace", $m.pace, 1...5, "Gentle", "Quick",
+                         "How fast the camera catches up when you move. Gentle is calmer; Quick keeps up with fast moves but can look jumpy.")
+                    Button("See what Follow me sees…") { m.onOpenDebug?() }.controlSize(.small)
+                }
+            }
+            card {
+                VStack(spacing: 10) {
+                    toggle("Live preview in the menu", $m.previewOn)
+                    Divider()
+                    toggle("Open when a meeting starts", $m.autoOpen)
+                    Divider()
+                    toggle("Open at login", Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) }))
+                }
+            }
+            card {
+                VStack(alignment: .leading, spacing: 8) {
+                    toggle("Keyboard shortcuts everywhere", $m.hotkeysOn)
+                    if m.hotkeysOn {
+                        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
+                            ForEach(Shortcuts.help, id: \.0) { keys, what in
+                                GridRow {
+                                    Text(keys).font(.system(size: 11, weight: .medium)).monospacedDigit()
+                                    Text(what).font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        if !m.hotkeysTaken.isEmpty {
+                            Text("Already used by another app: " + m.hotkeysTaken.joined(separator: ", "))
+                                .font(.system(size: 10)).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Text("Links like pocket3bar://shot/1 do the same from the Shortcuts app or a Stream Deck.")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            card {
+                VStack(alignment: .leading, spacing: 6) {
+                    toggle("Hand gestures", $m.gesturesOn)
+                    Text("Raise an open hand and hold it still for a second to turn Follow me on or off. Watched only while the camera is on anyway: in a call, with Follow me, or with the preview.")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            card {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Web panel").font(.system(size: 12, weight: .semibold))
+                        Text("The same controls in a browser tab, with keyboard shortcuts.")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Button("Open") { NSWorkspace.shared.open(BASE) }.controlSize(.small)
+                }
+            }
+            Divider().padding(.horizontal, 4)
+            MenuRow(title: "Quit Pocket3Bar", shortcut: "⌘Q") { NSApp.terminate(nil) }
+                .keyboardShortcut("q", modifiers: .command)
+                .padding(.horizontal, -6).padding(.bottom, -4)
+        }
+    }
+
+    func back() { withAnimation(.easeInOut(duration: 0.2)) { m.showSettings = false } }
+
+    func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        content().padding(12).frame(maxWidth: .infinity, alignment: .leading).tile()
+    }
+
+    func ends(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>,
+              _ low: String, _ high: String, _ note: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 12, weight: .semibold))
+            HStack(spacing: 8) {
+                Text(low).font(.system(size: 10)).foregroundStyle(.secondary)
+                Slider(value: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = $0.rounded() }), in: range)
+                    .controlSize(.small)
+                Text(high).font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            Text(note).font(.system(size: 10)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    func toggle(_ title: String, _ on: Binding<Bool>) -> some View {
+        HStack {
+            Text(title).font(.system(size: 12))
             Spacer()
-            Button("Web panel") { NSWorkspace.shared.open(BASE) }.controlSize(.small)
-            Button("Quit") { NSApp.terminate(nil) }.controlSize(.small)
+            Toggle("", isOn: on).labelsHidden().toggleStyle(.switch).controlSize(.mini)
         }
     }
 }
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+/// SwiftUI content that reports when its size changes, so the menu can re-fit around it.
+final class SizingHostingView<Content: View>: NSHostingView<Content> {
+    var onResize: (() -> Void)?
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        onResize?()
+    }
+}
+
+/// The menu window. It replaces NSPopover, which mis-places itself when a display is
+/// arranged above the main one: it opened under the icon, then jumped ~1,600 pt up onto
+/// the other display, mostly off-screen. This one is positioned by hand (see `place`).
+final class MenuPanel: NSPanel {
+    var onCancel: (() -> Void)?
+
+    init(content: NSView) {
+        super.init(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: true)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        level = .popUpMenu
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        isReleasedWhenClosed = false
+        // Panels hide themselves when the app deactivates, before we hear about it; then the
+        // app thought the menu was still open and kept the preview camera on. We hide it.
+        hidesOnDeactivate = false
+        let radius: CGFloat = 16
+        let bg = NSVisualEffectView()
+        bg.material = .popover
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.maskImage = NSImage(size: NSSize(width: 2 * radius + 1, height: 2 * radius + 1), flipped: false) { r in
+            NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        bg.maskImage?.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        bg.maskImage?.resizingMode = .stretch
+        content.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: bg.topAnchor),
+            content.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            content.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
+        ])
+        contentView = bg
+    }
+
+    override var canBecomeKey: Bool { true }   // borderless windows can't by default
+    override func cancelOperation(_ sender: Any?) { onCancel?() }   // Esc closes it
+}
+
+// MARK: - Global shortcuts, links and the on-screen confirmation
+
+/// System-wide hotkeys through Carbon's RegisterEventHotKey, which needs no Accessibility
+/// permission. Each key fires on press and, for the arrows, on release.
+final class HotKeys {
+    struct Key { let code: Int; let mods: Int; let name: String; let down: () -> Void }
+    static var current: HotKeys?
+    private var keys: [UInt32: Key] = [:]
+    private var refs: [EventHotKeyRef] = []
+    private var handler: EventHandlerRef?
+    private(set) var taken: [String] = []
+
+    init(_ list: [Key]) {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, ev, _ in
+            var id = EventHotKeyID()
+            GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            HotKeys.current?.keys[id.id]?.down()
+            return noErr
+        }, 1, &spec, nil, &handler)
+        for (i, k) in list.enumerated() {
+            var ref: EventHotKeyRef?
+            let id = EventHotKeyID(signature: OSType(0x50335342), id: UInt32(i + 1))   // 'P3SB'
+            if RegisterEventHotKey(UInt32(k.code), UInt32(k.mods), id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
+                refs.append(ref); keys[UInt32(i + 1)] = k
+            } else if !taken.contains(k.name) { taken.append(k.name) }
+        }
+        HotKeys.current = self
+    }
+
+    func remove() {
+        refs.forEach { UnregisterEventHotKey($0) }
+        refs = []; keys = [:]
+        if let handler { RemoveEventHandler(handler) }
+        handler = nil
+        if HotKeys.current === self { HotKeys.current = nil }
+    }
+}
+
+enum Shortcuts {
+    static let ctrlOpt = controlKey | optionKey
+    /// Shown in Settings.
+    static let help: [(String, String)] = [
+        ("⌃⌥ ← ↑ ↓ →", "Point the camera (hold)"),
+        ("⌃⌥⇧ ↑ ↓", "Zoom in, out"),
+        ("⌃⌥ 1–4", "Go to a saved shot"),
+        ("⌃⌥⇧ 1–4", "Save the shot"),
+        ("⌃⌥ T", "Follow me on, off"),
+        ("⌃⌥ L", "Level"),
+        ("⌃⌥ F", "Turn round"),
+        ("⌃⌥ P", "Open this menu"),
+    ]
+}
+
+/// A small pill under the menu bar icon confirming what a shortcut, link or gesture did,
+/// since the menu is usually closed then. It ignores the mouse and fades by itself.
+final class HUD {   // main thread only
+    private var panel: NSPanel?
+    private var fade: DispatchWorkItem?
+
+    func show(_ text: String, symbol: String, below icon: NSRect?) {
+        let view = NSHostingView(rootView: HUDView(text: text, symbol: symbol))
+        let size = view.fittingSize
+        let p = panel ?? {
+            let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+            p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
+            p.level = .statusBar; p.ignoresMouseEvents = true
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            return p
+        }()
+        panel = p
+        p.contentView = view
+        // Show it on the screen being worked on (the one with the active window). Every
+        // display's menu bar has the icon at the same distance from its right edge.
+        let screen = NSScreen.main ?? NSScreen.screens[0]
+        let vf = screen.visibleFrame
+        let iconScreen = icon.flatMap { i in NSScreen.screens.first { $0.frame.intersects(i) } }
+        let midX = icon.flatMap { i in iconScreen.map { vf.maxX - ($0.frame.maxX - i.midX) } } ?? vf.midX
+        let x = min(max(midX - size.width / 2, vf.minX + 8), vf.maxX - size.width - 8)
+        p.setFrame(NSRect(x: x, y: vf.maxY - size.height - 8, width: size.width, height: size.height), display: true)
+        p.alphaValue = 1
+        p.orderFrontRegardless()
+        fade?.cancel()
+        let w = DispatchWorkItem { [weak p] in
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.35; p?.animator().alphaValue = 0 }) { p?.orderOut(nil) }
+        }
+        fade = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: w)
+    }
+}
+
+struct DebugView: View {
+    @ObservedObject var feed: DebugFeed
+    @ObservedObject var m: Model
+    @AppStorage("debugGrid") private var grid = true
+
+    var body: some View {
+        let d = feed.d
+        HStack(alignment: .top, spacing: 0) {
+            GeometryReader { g in
+                let fs = d.pictureSize
+                let k = min(g.size.width / fs.width, g.size.height / fs.height)
+                let w = fs.width * k, h = fs.height * k
+                ZStack(alignment: .topLeading) {
+                    Color.black
+                    if let img = d.image {
+                        Image(decorative: img, scale: 1).resizable().frame(width: w, height: h)
+                    } else {
+                        Text("Waiting for the camera…").foregroundStyle(.white.opacity(0.7))
+                            .frame(width: w, height: h)
+                    }
+                    Canvas { c, _ in draw(c, d, CGSize(width: w, height: h)) }
+                        .frame(width: w, height: h)
+                }
+                .frame(width: w, height: h)
+                .frame(width: g.size.width, height: g.size.height)
+            }
+            .background(Color.black)
+            stats(d).frame(width: 290)
+        }
+        .frame(minWidth: 720, minHeight: 440)
+    }
+
+    private func draw(_ c: GraphicsContext, _ d: TrackDebug, _ s: CGSize) {
+        func P(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * s.width, y: p.y * s.height) }
+        func R(_ r: CGRect) -> CGRect { CGRect(x: r.minX * s.width, y: r.minY * s.height, width: r.width * s.width, height: r.height * s.height) }
+        if grid {
+            // A level grid (thirds, plus a stronger middle line) to judge the picture against.
+            var g = Path()
+            for f in [1.0 / 3, 2.0 / 3] {
+                g.move(to: CGPoint(x: 0, y: s.height * f)); g.addLine(to: CGPoint(x: s.width, y: s.height * f))
+                g.move(to: CGPoint(x: s.width * f, y: 0)); g.addLine(to: CGPoint(x: s.width * f, y: s.height))
+            }
+            c.stroke(g, with: .color(.white.opacity(0.3)), lineWidth: 1)
+            var mid = Path()
+            mid.move(to: CGPoint(x: 0, y: s.height / 2)); mid.addLine(to: CGPoint(x: s.width, y: s.height / 2))
+            c.stroke(mid, with: .color(.white.opacity(0.7)), lineWidth: 1)
+            // The straight edges it found: magenta ones are the vertical ones that set the tilt.
+            var vert = Path(), other = Path()
+            for e in d.edges {
+                if e.vertical { vert.move(to: P(e.a)); vert.addLine(to: P(e.b)) }
+                else { other.move(to: P(e.a)); other.addLine(to: P(e.b)) }
+            }
+            c.stroke(other, with: .color(.white.opacity(0.35)), lineWidth: 1)
+            c.stroke(vert, with: .color(Color(red: 1, green: 0.25, blue: 0.85)), lineWidth: 2)
+            // A true vertical turned by the measured tilt, through the middle.
+            if let t = d.lean {
+                let a = t * .pi / 180, r = s.height * 0.45, cx = s.width / 2, cy = s.height / 2
+                var l = Path()
+                l.move(to: CGPoint(x: cx + sin(a) * r, y: cy + cos(a) * r))
+                l.addLine(to: CGPoint(x: cx - sin(a) * r, y: cy - cos(a) * r))
+                c.stroke(l, with: .color(Color(red: 1, green: 0.25, blue: 0.85)), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            }
+            // Vision's guess at the room's horizon, through the middle.
+            if let h = d.horizon {
+                let a = h * .pi / 180, r = s.width * 0.42, cx = s.width / 2, cy = s.height / 2
+                var l = Path()
+                l.move(to: CGPoint(x: cx - cos(a) * r, y: cy + sin(a) * r))
+                l.addLine(to: CGPoint(x: cx + cos(a) * r, y: cy - sin(a) * r))
+                c.stroke(l, with: .color(.cyan), lineWidth: 2)
+                c.draw(Text(String(format: "%+.1f°", h)).font(.system(size: 11, weight: .bold)).foregroundStyle(.cyan),
+                       at: CGPoint(x: cx + cos(a) * r, y: cy - sin(a) * r - 4), anchor: .bottomTrailing)
+            }
+        }
+        // Where it aims the eyes, and the box where it doesn't bother moving.
+        let dead = R(d.dead)
+        c.stroke(Path(dead), with: .color(.yellow.opacity(0.7)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+        let a = P(d.aim)
+        var cross = Path()
+        cross.move(to: CGPoint(x: a.x - 10, y: a.y)); cross.addLine(to: CGPoint(x: a.x + 10, y: a.y))
+        cross.move(to: CGPoint(x: a.x, y: a.y - 10)); cross.addLine(to: CGPoint(x: a.x, y: a.y + 10))
+        c.stroke(cross, with: .color(.yellow), lineWidth: 1.5)
+        // Every face it found, with how sure it is.
+        for (r, conf) in d.faces {
+            let rr = R(r)
+            c.stroke(Path(roundedRect: rr, cornerRadius: 4), with: .color(.white.opacity(0.6)), lineWidth: 1)
+            c.draw(Text(String(format: "%.0f%%", conf * 100)).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white),
+                   at: CGPoint(x: rr.minX, y: rr.maxY + 2), anchor: .topLeading)
+        }
+        if let f = d.face {
+            c.stroke(Path(roundedRect: R(f), cornerRadius: 4), with: .color(.green), lineWidth: 2.5)
+        }
+        // Bodies (used when the face is turned away).
+        for b in d.bodies {
+            c.stroke(Path(roundedRect: R(b), cornerRadius: 4), with: .color(.blue.opacity(0.8)), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+        }
+        let target = d.eyes.map { ($0, Color.green) } ?? d.body.map { ($0, Color.blue) }
+        if let (p, col) = target {
+            let e = P(p)
+            c.fill(Path(ellipseIn: CGRect(x: e.x - 5, y: e.y - 5, width: 10, height: 10)), with: .color(col))
+            var line = Path(); line.move(to: e); line.addLine(to: a)
+            c.stroke(line, with: .color(col.opacity(0.8)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+        }
+        // Hands: the skeleton, green if it counts as an open hand.
+        let bones: [[Int]] = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [0, 9, 10, 11, 12], [0, 13, 14, 15, 16], [0, 17, 18, 19, 20]]
+        for hand in d.hands {
+            let col: Color = hand.ok ? .green : .orange
+            for chain in bones {
+                var p = Path(); var started = false
+                for i in chain {
+                    guard let j = hand.joints[i] else { started = false; continue }
+                    if started { p.addLine(to: P(j)) } else { p.move(to: P(j)); started = true }
+                }
+                c.stroke(p, with: .color(col), lineWidth: 2)
+            }
+            for j in hand.joints.compactMap({ $0 }) {
+                let q = P(j)
+                c.fill(Path(ellipseIn: CGRect(x: q.x - 2.5, y: q.y - 2.5, width: 5, height: 5)), with: .color(col))
+            }
+            if let w = hand.joints[0] {
+                c.draw(Text(hand.note).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white),
+                       at: CGPoint(x: P(w).x, y: P(w).y + 8), anchor: .top)
+            }
+        }
+    }
+
+    private func row(_ k: String, _ v: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(k).foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Text(v).multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func stats(_ d: TrackDebug) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                    Circle().fill(d.face != nil ? Color.green : d.body != nil ? Color.blue : Color.orange).frame(width: 8, height: 8)
+                    Text(d.state.isEmpty ? "Starting…" : d.state).font(.system(size: 13, weight: .semibold))
+                }
+                Toggle("Follow me", isOn: Binding(get: { m.trackMode == .on },
+                                                  set: { m.setTracking($0 ? .on : .off) }))
+                    .toggleStyle(.switch).controlSize(.small)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Face").font(.system(size: 11, weight: .semibold))
+                    row("faces found", d.faces.isEmpty ? "none" : d.faces.map { String(format: "%.0f%%", $0.1 * 100) }.joined(separator: ", "))
+                    row("off target x", d.ex.map { String(format: "%+.2f", $0) } ?? "–")
+                    row("off target y", d.ey.map { String(format: "%+.2f", $0) } ?? "–")
+                    row("speed sent", String(format: "pan %.1f°/s  tilt %.1f°/s", d.vpan, d.vtilt))
+                    row("looks", String(format: "%.0f a second, %.0f ms each", d.looks, d.faceMs))
+                    if let b = d.bodyMs { row("body look", String(format: "%.0f ms, %d found", b, d.bodies.count)) }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Hand gesture").font(.system(size: 11, weight: .semibold))
+                    row("gestures", d.gestures ? "on" : "off (Settings)")
+                    row("hands found", d.hands.isEmpty ? "none" : "\(d.hands.count)")
+                    ForEach(Array(d.hands.enumerated()), id: \.offset) { _, h in
+                        Text("• " + h.note).foregroundStyle(h.ok ? .green : .orange)
+                    }
+                    ProgressView(value: min(d.palmHeld, d.palmNeeded), total: d.palmNeeded)
+                        .controlSize(.small)
+                    if let ms = d.handMs { row("hand look", String(format: "%.0f ms, 4 a second", ms)) }
+                    Text("Raise an open hand, fingers up, away from your face, and hold it still for 1.5 s. It's the only gesture: it turns Follow me on or off.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Level").font(.system(size: 11, weight: .semibold))
+                    Toggle("Level grid", isOn: $grid).toggleStyle(.switch).controlSize(.mini)
+                    row("picture tilt", d.lean.map { abs($0) < 0.5 ? "level" :
+                        String(format: "%.1f° %@", abs($0), $0 > 0 ? "up to the right" : "down to the right") } ?? "can't tell")
+                    row("vertical edges", d.leanCount > 0 ? "\(d.leanCount) agree" : "too few")
+                    row("Vision's horizon", d.horizon.map { String(format: "%+.1f°", $0) } ?? "–")
+                    if let ms = d.edgeMs { row("edge look", String(format: "%.0f ms, 2 a second", ms)) }
+                    row("horizon setting", m.state.map { "\(Int($0.roll))° (level: \(m.levelRoll)°)" } ?? "–")
+                    Button(m.levelling ?? "Find the horizon") { m.findHorizon() }
+                        .disabled(m.levelling != nil || m.state == nil).controlSize(.small)
+                    HStack(spacing: 6) {
+                        Button("Re-centre") { m.recentre() }
+                        Button("Reset to 0°") {
+                            m.levelRoll = 0
+                            m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0])
+                        }
+                    }.controlSize(.small).disabled(m.levelling != nil)
+                    if let r = m.levelResult {
+                        Text(r).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("With Level grid on: magenta lines are the vertical edges it found (door frames, furniture, corners), and the dashed magenta line is a true vertical as the camera sees it. Vertical edges stay vertical wherever the camera points, unlike horizontal ones, which slant with perspective. Cyan: Vision's own horizon guess, for comparison. Find the horizon zooms out, focuses far, looks ahead and a little either side with the camera level, and straightens the horizon until it's within half a degree. Re-centre points straight ahead and goes back to that setting; Reset to 0° forgets it.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Camera").font(.system(size: 11, weight: .semibold))
+                    row("video", String(format: "%.0f × %.0f", d.frameSize.width, d.frameSize.height))
+                    row("real picture", String(format: "%.0f × %.0f", d.pictureSize.width, d.pictureSize.height))
+                    row("view", d.span)
+                    row("pan direction", d.mirrored ? "flipped" : "normal")
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Green box: the face it follows. Grey: other faces. Yellow cross: where it puts your eyes; inside the dashed yellow box it doesn't move. Blue: bodies. Orange hand: seen, but not an open hand (the note says why); green: open hand.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Button("Open log") {
+                    NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser
+                        .appendingPathComponent("Library/Logs/Pocket3Bar.log"))
+                }.controlSize(.small)
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .padding(14)
+        }
+    }
+}
+
+struct HUDView: View {
+    let text: String, symbol: String
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+            Text(text).font(.system(size: 13, weight: .medium)).lineLimit(1)
+        }
+        .fixedSize()
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+        .padding(1)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var item: NSStatusItem!
-    let popover = NSPopover()
+    var panel: MenuPanel!
+    var hosting: SizingHostingView<PanelView>!
+    var lastHide = 0.0
     var model: Model!
+    var hotkeys: HotKeys?
+    let hud = HUD()
+    var debugWindow: NSWindow?
+    let debugFeed = DebugFeed()
 
     func applicationWillFinishLaunching(_ n: Notification) {
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleURL(_:reply:)),
@@ -816,17 +2298,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model = Model()
             model.onIconChange = { [weak self] in self?.updateIcon() }
             model.onMeetingStart = { [weak self] in self?.show() }
+            model.onHotkeysChange = { [weak self] in self?.installHotkeys() }
+            model.onGesture = { [weak self] in self?.perform("toggle-follow") }
+            model.onOpenDebug = { [weak self] in self?.openDebug() }
         }
+        installHotkeys()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
         item.button?.action = #selector(toggle)
-        popover.behavior = .transient
-        popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: PanelView(m: model))
-        NotificationCenter.default.addObserver(forName: NSPopover.didCloseNotification, object: popover, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.model.popoverOpen = false }
+        hosting = SizingHostingView(rootView: PanelView(m: model))
+        hosting.onResize = { [weak self] in
+            guard let self, let panel = self.panel, panel.isVisible else { return }   // nil while it's built
+            DispatchQueue.main.async { self.place() }
+        }
+        panel = MenuPanel(content: hosting)
+        panel.delegate = self
+        panel.onCancel = { [weak self] in   // Esc: back from settings, else close
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                if self.model.showSettings { withAnimation(.easeInOut(duration: 0.2)) { self.model.showSettings = false } }
+                else { self.hide() }
+            }
         }
         updateIcon()
+        // When the camera turns on, macOS adds its green indicator to the menu bar and the
+        // icons shift; keep the open menu under ours.
+        if let bw = item.button?.window {
+            NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: bw, queue: .main) {
+                [weak self] _ in if let self, self.panel.isVisible { self.place() }
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ n: Notification) {
+        MainActor.assumeIsolated { model?.stopServer() }
     }
 
     func updateIcon() {
@@ -843,21 +2348,165 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func toggle() { popover.isShown ? popover.performClose(nil) : show() }
+    @objc func toggle() {
+        if panel.isVisible { hide() }
+        // A click on the icon first takes focus from the open menu, which closes it; don't
+        // let that same click open it again.
+        else if CACurrentMediaTime() - lastHide > 0.25 { show() }
+    }
 
     func show() {
-        guard let b = item.button, !popover.isShown else { return }
+        guard !panel.isVisible else { return }
         MainActor.assumeIsolated { model.popoverOpen = true; model.refresh() }
         NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        place()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func hide() {
+        if panel.isVisible {
+            panel.orderOut(nil)
+            lastHide = CACurrentMediaTime()
+        }
+        MainActor.assumeIsolated { model.popoverOpen = false }   // always: this stops the preview camera
+    }
+
+    /// Put the menu under the icon, on the icon's display: left edge at the icon, slid left
+    /// only as far as needed to fit, never off-screen. The top stays put when the content
+    /// grows or shrinks.
+    func place() {
+        guard let b = item.button, let bw = b.window else { return }
+        let icon = bw.convertToScreen(b.convert(b.bounds, to: nil))
+        let screen = bw.screen ?? NSScreen.screens.first { $0.frame.intersects(icon) } ?? NSScreen.main!
+        let visible = screen.visibleFrame, margin: CGFloat = 6
+        let size = hosting.fittingSize
+        let top = min(icon.minY, visible.maxY) - 4
+        let height = min(size.height, top - visible.minY - margin)
+        let x = max(visible.minX + margin, min(icon.minX, visible.maxX - margin - size.width))
+        panel.setFrame(NSRect(x: x, y: top - height, width: size.width, height: height), display: true)
+    }
+
+    func windowDidResignKey(_ n: Notification) {   // clicked elsewhere
+        if (n.object as? NSWindow) === panel { hide() }
+    }
+
+    func windowWillClose(_ n: Notification) {
+        guard let w = n.object as? NSWindow, w === debugWindow else { return }
+        MainActor.assumeIsolated { model.tracker.setDebug(false, nil) }
+        debugWindow = nil
+    }
+
+    /// "What Follow me sees": the whole camera frame with everything it found drawn on top.
+    func openDebug() {
+        hide()
+        NSApp.activate(ignoringOtherApps: true)
+        if let w = debugWindow { w.makeKeyAndOrderFront(nil); return }
+        MainActor.assumeIsolated {
+            let feed = debugFeed
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 560),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            w.title = "Follow me: what it sees"
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: DebugView(feed: feed, m: model))
+            w.center()
+            w.delegate = self
+            debugWindow = w
+            w.makeKeyAndOrderFront(nil)
+            model.tracker.setDebug(true) { [weak feed] d in feed?.d = d }
+        }
+    }
+
+    func openSettings() {
+        show()
+        MainActor.assumeIsolated { model.showSettings = true }
     }
 
     @objc func handleURL(_ e: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
         let url = e.paramDescriptor(forKeyword: keyDirectObject)?.stringValue ?? ""
-        if url.hasPrefix("pocket3bar://show") { DispatchQueue.main.async { self.show() } }
-        if url.hasPrefix("pocket3bar://track") {
-            let on = !url.hasSuffix("off")
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.model.setTracking(on ? .on : .off) } }
+        let action = url.replacingOccurrences(of: "pocket3bar://", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        DispatchQueue.main.async { self.perform(action) }
+    }
+
+    /// One place for everything a shortcut or a pocket3bar:// link can do:
+    ///   show, settings, follow, hold, free, track[/off], level, flip,
+    ///   shot/N, save/N, zoom/in, zoom/out, zoom/2.5
+    func perform(_ action: String) {
+        MainActor.assumeIsolated {
+            let parts = action.lowercased().split(separator: "/").map(String.init)
+            let m = model!
+            func say(_ t: String, _ sym: String) {
+                if !panel.isVisible { hud.show(t, symbol: sym, below: iconFrame) }
+            }
+            switch (parts.first ?? "", parts.count > 1 ? parts[1] : nil) {
+            case ("show", _): show()
+            case ("settings", _): openSettings()
+            case ("debug", _): openDebug()
+            case ("horizon", _): MainActor.assumeIsolated { model.findHorizon() }
+            case ("follow", _), ("track", nil), ("track", "on"):
+                m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video")
+            case ("hold", _), ("track", "off"), ("track-off", _):
+                m.setFraming(.hold); say("Holding the shot", "lock")
+            case ("free", _):
+                m.setFraming(.free); say("Moving freely", "wind")
+            case ("toggle-follow", _):
+                if m.framing == .follow { m.setFraming(.hold); say("Follow me off", "lock") }
+                else { m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video") }
+            case ("level", _): m.recentre(); say("Level", "scope")
+            case ("flip", _): m.flip(); say("Turning round", "arrow.triangle.2.circlepath")
+            case ("shot", let n?):
+                guard let i = Int(n), (1...4).contains(i) else { return }
+                if m.state?.presets[n] != nil { m.preset(i, save: false); say("Shot \(i)", "rectangle.on.rectangle") }
+                else { say("Shot \(i) is empty", "rectangle.dashed") }
+            case ("save", let n?):
+                guard let i = Int(n), (1...4).contains(i) else { return }
+                m.preset(i, save: true); say("Saved shot \(i)", "plus.rectangle.on.rectangle")
+            case ("zoom", let v?):
+                let z: Double?
+                switch v {
+                case "in": z = m.zoomStep(0.5)
+                case "out": z = m.zoomStep(-0.5)
+                default:
+                    z = Double(v).map { v in m.state.map { min($0.ranges.zoom[1], max($0.ranges.zoom[0], v)) } ?? v }
+                    if let z { m.post("api/zoom", ["zoom": z]) }
+                }
+                if let z { say(String(format: "Zoom %.1f×", z), "plus.magnifyingglass") }
+            default:
+                debugLog("unknown action: \(action)")
+            }
+        }
+    }
+
+    var iconFrame: NSRect? {
+        guard let b = item?.button, let w = b.window else { return nil }
+        return w.convertToScreen(b.convert(b.bounds, to: nil))
+    }
+
+    func installHotkeys() {
+        hotkeys?.remove(); hotkeys = nil
+        MainActor.assumeIsolated {
+            guard model.hotkeysOn else { model.hotkeysTaken = []; return }
+            let co = Shortcuts.ctrlOpt, cos = co | shiftKey
+            var keys: [HotKeys.Key] = []
+            let act = { [weak self] (a: String) in { () -> Void in DispatchQueue.main.async { self?.perform(a) } } }
+            for (i, code) in [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4].enumerated() {
+                keys.append(.init(code: code, mods: co, name: "⌃⌥\(i + 1)", down: act("shot/\(i + 1)")))
+                keys.append(.init(code: code, mods: cos, name: "⌃⌥⇧\(i + 1)", down: act("save/\(i + 1)")))
+            }
+            keys.append(.init(code: kVK_ANSI_T, mods: co, name: "⌃⌥T", down: act("toggle-follow")))
+            keys.append(.init(code: kVK_ANSI_L, mods: co, name: "⌃⌥L", down: act("level")))
+            keys.append(.init(code: kVK_ANSI_F, mods: co, name: "⌃⌥F", down: act("flip")))
+            keys.append(.init(code: kVK_ANSI_P, mods: co, name: "⌃⌥P", down: { [weak self] in DispatchQueue.main.async { self?.toggle() } }))
+            keys.append(.init(code: kVK_UpArrow, mods: cos, name: "⌃⌥⇧↑", down: act("zoom/in")))
+            keys.append(.init(code: kVK_DownArrow, mods: cos, name: "⌃⌥⇧↓", down: act("zoom/out")))
+            for (code, name) in [(kVK_LeftArrow, "←"), (kVK_RightArrow, "→"), (kVK_UpArrow, "↑"), (kVK_DownArrow, "↓")] {
+                keys.append(.init(code: code, mods: co, name: "⌃⌥" + name, down: { [weak self] in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.model.arrowDown(UInt16(code)) } }
+                }))
+            }
+            let h = HotKeys(keys)
+            hotkeys = h
+            model.hotkeysTaken = h.taken
+            if !h.taken.isEmpty { debugLog("shortcuts already taken: \(h.taken)") }
         }
     }
 }

@@ -11,8 +11,12 @@ receiving it, so a background thread re-sends the target ~6x/second while
 "hold" is on. Releasing lets the camera return to its own follow behaviour.
 """
 
+import base64
 import json
+import math
 import os
+import re
+import select
 import struct
 import subprocess
 import threading
@@ -20,22 +24,32 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-UVCCTL = os.path.join(HERE, "uvcctl")
+UVCCTL = os.environ.get("POCKET3_UVCCTL", os.path.join(HERE, "uvcctl"))   # tests swap in a fake
 # Presets live outside the code folder (which may be inside the signed app bundle).
 DATA_DIR = os.environ.get("POCKET3_DATA",
                           os.path.expanduser("~/Library/Application Support/Pocket3Bar"))
 PRESETS_FILE = os.path.join(DATA_DIR, "presets.json")
+SHOTS_DIR = os.path.join(DATA_DIR, "shots")   # a small picture of each saved shot
 PORT = int(os.environ.get("PORT", "8765"))
 
 CT, XU = 1, 6                    # camera terminal / extension unit entity ids
 ZOOM, PANTILT, ROLL = 11, 13, 15  # UVC selectors
+FOCUS, AUTOFOCUS = 6, 8           # focus position (0 = far, 4095 = close on the Pocket 3), autofocus on/off
 ARCSEC = 3600
-# Measured on the Pocket 3: USB moves stay on whichever side the camera faces, within
-# these pan limits. (Moves can flip selfie to front if the camera body itself is
-# leaning far forward; gimbal tilt alone, down to -90, is fine.)
-PAN_LIMITS = {"front": (-35, 40), "selfie": (145, 215)}
+# Pan covers the whole range the camera reports (-35 to 215 on firmware 0504), so one
+# move can swing between front (about 0) and selfie (about 180).
+DRIFT_LIMIT = 60      # deg: farther than this from the target, after DRIFT_GRACE...
+DRIFT_GRACE = 3.0     # s: ...means the camera was turned by hand; stop holding
 GLIDE_TIMEOUT = 0.5   # s: a glide speed lapses (eases to a stop) if the page stops renewing it
-GLIDE_EASE = 0.25     # s: time constant for easing between speeds
+GLIDE_EASE = 0.25
+LENS_SETTLE = 2.0     # s: the camera reports the old zoom/roll for up to ~1 s after a change
+MOVE_MIN, MOVE_MAX = 0.6, 3.0   # s: a move to a saved shot takes longer the further it goes
+
+# What Pocket3Bar was tested against. None of the camera's webcam behaviour is documented
+# by DJI, so if a firmware update changes the USB release number or the control ranges,
+# the menu says so instead of quietly misbehaving. Add a release here once it's tested.
+TESTED_FIRMWARE = {"0504"}   # USB bcdDevice, as `uvcctl info` prints it
+TESTED_RANGES = {"pan": [-35.0, 215.0], "tilt": [-90.0, 90.0], "zoom": [1.0, 4.0], "roll": [-30, 30]}
 
 _lock = threading.Lock()
 
@@ -44,12 +58,45 @@ class CameraError(Exception):
     pass
 
 
+HELPER_TIMEOUT = 3   # s: a helper that takes longer is restarted
+_helper = None   # a long-running `uvcctl serve`: one request per line, one reply per line
+
+
+def _stop_helper():
+    global _helper
+    if _helper:
+        _helper.kill()
+        _helper.wait()
+        for pipe in (_helper.stdin, _helper.stdout):
+            try:
+                pipe.close()
+            except OSError:   # the write side may still hold unflushed bytes for a dead helper
+                pass
+        _helper = None
+
+
 def _run(*args):
+    """Send one request to the uvcctl helper. Tracking sends ~25 a second, so the helper
+    stays running instead of starting a process (and finding the camera) for each one."""
+    global _helper
     with _lock:
-        r = subprocess.run([UVCCTL, *map(str, args)], capture_output=True, text=True, timeout=3)
-    out = r.stdout.strip()
-    if r.returncode != 0 or out.startswith("ERR"):
-        raise CameraError(out or r.stderr.strip() or "camera not responding")
+        if _helper is None or _helper.poll() is not None:
+            _stop_helper()
+            _helper = subprocess.Popen([UVCCTL, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       text=True, bufsize=1)
+        try:
+            _helper.stdin.write(" ".join(map(str, args)) + "\n")
+            _helper.stdin.flush()
+            if not select.select([_helper.stdout], [], [], HELPER_TIMEOUT)[0]:
+                raise TimeoutError
+            out = _helper.stdout.readline().strip()
+            if not out and _helper.poll() is not None:
+                raise BrokenPipeError
+        except (OSError, TimeoutError):
+            _stop_helper()   # hung or died: start a fresh one next time
+            raise CameraError("camera not responding")
+    if out.startswith("ERR"):
+        raise CameraError(out[4:] or "camera not responding")
     return bytes.fromhex(out)
 
 
@@ -74,6 +121,17 @@ def read_ranges():
     }
 
 
+def untested(firmware, ranges):
+    """A warning if this camera doesn't look like the one Pocket3Bar was tested with."""
+    if ranges != TESTED_RANGES:
+        return ("The camera reports different control ranges than Pocket3Bar was tested with "
+                "(a firmware update?). Moves may not behave as expected.")
+    if firmware not in TESTED_FIRMWARE:
+        return (f"Camera firmware {firmware} hasn't been tested with Pocket3Bar. "
+                "If something misbehaves, that's the likely reason.")
+    return None
+
+
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
@@ -81,18 +139,26 @@ def clamp(v, lo, hi):
 class Gimbal:
     def __init__(self):
         self.ranges = None
+        self.firmware = None
+        self.warning = None   # set when the camera differs from the tested one
         self.target = None   # (pan, tilt) degrees, or None when released
+        self.target_time = 0.0
         self.hold = False
         # Glide mode (face tracking): the page sends a speed; the loop eases toward it
         # and moves the target a little on every tick instead of jumping.
         self.cmd_vel = (0.0, 0.0)   # deg/s requested by the page
         self.vel = (0.0, 0.0)       # deg/s actually applied (eased)
         self.vel_time = 0.0         # when the page last sent a speed
+        self.ease = GLIDE_EASE
+        # Travel (saved shots): pan, tilt, zoom and horizon ease together along a path.
+        self.path = None
         threading.Thread(target=self._loop, daemon=True).start()
 
     def ensure(self):
         if self.ranges is None:
-            self.ranges = read_ranges()
+            ranges, firmware = read_ranges(), _run("info").hex()   # both, or retry next time
+            self.firmware, self.warning = firmware, untested(firmware, ranges)
+            self.ranges = ranges
 
     def position(self):
         p, t = struct.unpack("<ii", get("81", PANTILT, 8))
@@ -101,36 +167,88 @@ class Gimbal:
     def _send(self, pan, tilt):
         set_ctrl(PANTILT, struct.pack("<ii", round(pan * ARCSEC), round(tilt * ARCSEC)))
 
-    def goto(self, pan, tilt, facing=None):
+    def goto(self, pan, tilt):
         self.ensure()
-        facing = facing or ("selfie" if pan > 90 else "front")
-        pan = clamp(pan, *PAN_LIMITS[facing])
+        pan = clamp(pan, *self.ranges["pan"])
         tilt = clamp(tilt, *self.ranges["tilt"])
-        self.target = (pan, tilt)
+        self.target, self.target_time = (pan, tilt), time.time()
         self.cmd_vel = self.vel = (0.0, 0.0)   # a direct move cancels any glide
+        self.path = None
         self.hold = True
         self._send(pan, tilt)
         return self.target
 
     def nudge(self, dpan, dtilt):
         base = self.target or self.position()
-        # stay on the side the camera is already facing
-        return self.goto(base[0] + dpan, base[1] + dtilt, "selfie" if base[0] > 90 else "front")
+        return self.goto(base[0] + dpan, base[1] + dtilt)
 
-    def glide(self, vpan, vtilt):
-        """Set a pan/tilt speed in deg/s; it lapses if not renewed within GLIDE_TIMEOUT."""
+    def flip(self):
+        """Turn round: front to selfie or back, keeping the tilt."""
+        pan, tilt = self.target or self.position()
+        return self.goto(pan + 180 if pan <= 90 else pan - 180, tilt)
+
+    def glide(self, vpan, vtilt, ease=None):
+        """Set a pan/tilt speed in deg/s; it lapses if not renewed within GLIDE_TIMEOUT.
+        `ease` (s) is how gently speed changes: the face tracker asks for a quicker one
+        than the joystick, so it keeps up."""
         if self.target is None:
             self.ensure()
             p, t = self.position()
-            self.target = (p, t)
+            self.target, self.target_time = (p, t), time.time()
             self.hold = True
+        self.path = None
         self.cmd_vel = (vpan, vtilt)
+        self.ease = clamp(ease, 0.05, 1.0) if ease else GLIDE_EASE
         self.vel_time = time.time()
 
     def release(self):
         self.hold = False
         self.target = None
+        self.path = None
         self.cmd_vel = self.vel = (0.0, 0.0)
+
+    def travel(self, pan, tilt, zoom, roll):
+        """Ease to a saved shot: slow to start, quicker in the middle, slow to arrive,
+        with zoom and horizon changing along the way instead of jumping."""
+        self.ensure()
+        r = self.ranges
+        end = {"pan": clamp(pan, *r["pan"]), "tilt": clamp(tilt, *r["tilt"]),
+               "zoom": clamp(zoom, *r["zoom"]), "roll": clamp(int(roll), *r["roll"])}
+        p0, t0 = self.target or self.position()
+        start = {"pan": p0, "tilt": t0, "zoom": zoom_now(), "roll": roll_now()}
+        dur = clamp(MOVE_MIN + math.hypot(end["pan"] - p0, end["tilt"] - t0) / 70
+                    + abs(end["zoom"] - start["zoom"]) * 0.3, MOVE_MIN, MOVE_MAX)
+        self.cmd_vel = self.vel = (0.0, 0.0)
+        self.target, self.target_time = (p0, t0), time.time()
+        self.hold = True
+        self.path = {"from": start, "to": end, "t0": time.time(), "dur": dur, "zoom": None, "roll": None}
+        return end
+
+    def lens_moved(self, key):
+        """Zoom or horizon was set by hand mid-move: leave that one alone from now on."""
+        path = self.path
+        if path:
+            path["to"].pop(key, None)
+
+    def _follow(self, path, now):
+        k = min(1.0, (now - path["t0"]) / path["dur"])
+        e = (1 - math.cos(math.pi * k)) / 2
+        at = {key: path["from"][key] + (v - path["from"][key]) * e for key, v in list(path["to"].items())}
+        if self.path is not path:   # cancelled meanwhile by a direct move
+            return
+        self.target, self.target_time = (at["pan"], at["tilt"]), now
+        if "zoom" in at:
+            z = round(at["zoom"], 2)
+            if path["zoom"] is None or abs(z - path["zoom"]) >= 0.02 or (k >= 1 and z != path["zoom"]):
+                set_zoom(z)
+                path["zoom"] = z
+        if "roll" in at:
+            rl = round(at["roll"])
+            if rl != path["roll"]:
+                set_roll(rl)
+                path["roll"] = rl
+        if k >= 1:
+            self.path = None
 
     def _loop(self):
         last_check = 0.0
@@ -141,20 +259,23 @@ class Gimbal:
             gliding = False
             if self.hold and self.target:
                 try:
-                    # If the camera was flipped by hand (front <-> selfie), stop holding
-                    # the old side or we'd drag it back.
-                    if now - last_check > 1.0:
+                    # If the camera was turned by hand (say front <-> selfie on the camera),
+                    # stop holding, or we'd drag it back. Moves get time to arrive first.
+                    if now - last_check > 1.0 and now - self.target_time > DRIFT_GRACE:
                         last_check = now
-                        if (self.position()[0] > 90) != (self.target[0] > 90):
+                        if abs(self.position()[0] - self.target[0]) > DRIFT_LIMIT:
                             self.release()
                             continue
+                    path = self.path
+                    if path:
+                        self._follow(path, now)
+                        gliding = True
                     cmd = self.cmd_vel if now - self.vel_time < GLIDE_TIMEOUT else (0.0, 0.0)
-                    a = min(1.0, dt / GLIDE_EASE)          # ease speed changes in and out
+                    a = min(1.0, dt / self.ease)          # ease speed changes in and out
                     v = tuple(o + (c - o) * a for o, c in zip(self.vel, cmd))
                     self.vel = tuple(0.0 if abs(x) < 0.05 else x for x in v)
                     if self.vel != (0.0, 0.0) and self.target:
-                        side = "selfie" if self.target[0] > 90 else "front"
-                        self.target = (clamp(self.target[0] + self.vel[0] * dt, *PAN_LIMITS[side]),
+                        self.target = (clamp(self.target[0] + self.vel[0] * dt, *self.ranges["pan"]),
                                        clamp(self.target[1] + self.vel[1] * dt, *self.ranges["tilt"]))
                         gliding = True
                     if self.target:
@@ -181,20 +302,81 @@ def save_presets(p):
         json.dump(p, f, indent=2)
 
 
+# Last zoom/roll asked for, and when. The camera takes a moment to report a new value
+# (zoom passes through in-between values on the way), so for a short while state()
+# reports what was asked for; otherwise sliders jump back and forth when let go.
+lens_cmd = {}
+
+
+def set_zoom(z):
+    set_ctrl(ZOOM, struct.pack("<H", round(z * 100)))
+    lens_cmd["zoom"] = (round(z, 2), time.time())
+
+
+def set_roll(r):
+    set_ctrl(ROLL, struct.pack("<h", int(r)))
+    lens_cmd["roll"] = (int(r), time.time())
+
+
+def lens(key, actual, tol):
+    c = lens_cmd.get(key)
+    if c and time.time() - c[1] < LENS_SETTLE and abs(actual - c[0]) > tol:
+        return c[0]
+    return actual
+
+
+def zoom_now():
+    return lens("zoom", struct.unpack("<H", get("81", ZOOM, 2))[0] / 100, 0.015)
+
+
+def roll_now():
+    return lens("roll", struct.unpack("<h", get("81", ROLL, 2))[0], 0)
+
+
+def thumb_file(slot):
+    return os.path.join(SHOTS_DIR, f"{int(slot)}.jpg")
+
+
+def drop_thumb(slot):
+    try:
+        os.remove(thumb_file(slot))
+    except OSError:
+        pass
+
+
+def presets_with_thumbs():
+    """Saved shots, each with a `thumb` version (file time) when it has a picture."""
+    p = load_presets()
+    for k, v in p.items():
+        try:
+            v["thumb"] = int(os.path.getmtime(thumb_file(k)) * 1000)
+        except (OSError, ValueError):
+            pass
+    return p
+
+
 def state():
     gimbal.ensure()
     pan, tilt = gimbal.position()
+    path = gimbal.path   # while travelling to a shot, report where it's going
+    target = (path["to"]["pan"], path["to"]["tilt"]) if path else gimbal.target
     return {
         "connected": True,
         "pan": round(pan, 1), "tilt": round(tilt, 1),
-        "zoom": struct.unpack("<H", get("81", ZOOM, 2))[0] / 100,
-        "roll": struct.unpack("<h", get("81", ROLL, 2))[0],
+        "zoom": zoom_now(),
+        "roll": roll_now(),
         "hold": gimbal.hold,
         "facing": "selfie" if pan > 90 else "front",
-        "target": [round(x, 2) for x in gimbal.target] if gimbal.target else None,
+        "target": [round(x, 2) for x in target] if target else None,
+        "moving": path is not None,
         "ranges": gimbal.ranges,
-        "presets": load_presets(),
+        "firmware": gimbal.firmware,
+        "warning": gimbal.warning,
+        "presets": presets_with_thumbs(),
     }
+
+
+focus_before = None   # where autofocus had the lens before "focus far"
 
 
 def handle(path, body):
@@ -202,7 +384,8 @@ def handle(path, body):
         return state()
     if path == "/api/glide":
         # Face tracker: a pan/tilt speed in deg/s, renewed several times a second.
-        gimbal.glide(float(body.get("pan", 0)), float(body.get("tilt", 0)))
+        gimbal.glide(float(body.get("pan", 0)), float(body.get("tilt", 0)),
+                     float(body["ease"]) if body.get("ease") else None)
         return {"ok": True}
     if path == "/api/track":
         # Small relative step from the panel's face tracker. Kept light (no full state
@@ -217,15 +400,41 @@ def handle(path, body):
         gimbal.release()
     elif path == "/api/level":
         cur = gimbal.target or gimbal.position()
-        gimbal.goto(cur[0], 0, "selfie" if cur[0] > 90 else "front")
+        gimbal.goto(cur[0], 0)
+    elif path == "/api/recentre":
+        # Straight ahead on the side it faces, tilt flat, horizon at the level setting the
+        # app found (0 if none).
+        gimbal.ensure()
+        set_roll(clamp(int(body.get("roll", 0)), *gimbal.ranges["roll"]))
+        cur = gimbal.target or gimbal.position()
+        gimbal.goto(180 if cur[0] > 90 else 0, 0)
+    elif path == "/api/flip":
+        gimbal.flip()
     elif path == "/api/zoom":
         gimbal.ensure()
         z = clamp(float(body["zoom"]), *gimbal.ranges["zoom"])
-        set_ctrl(ZOOM, struct.pack("<H", round(z * 100)))
+        gimbal.lens_moved("zoom")
+        set_zoom(z)
     elif path == "/api/roll":
         gimbal.ensure()
         r = clamp(int(body["roll"]), *gimbal.ranges["roll"])
-        set_ctrl(ROLL, struct.pack("<h", r))
+        gimbal.lens_moved("roll")
+        set_roll(r)
+    elif path == "/api/focus":
+        # {"far": true}: autofocus off, focus on the far end (to measure the room's edges);
+        # {"auto": true}: autofocus back on. The camera's autofocus doesn't refocus a still
+        # scene by itself, so first put the focus back where it was.
+        global focus_before
+        if body.get("far"):
+            if focus_before is None:
+                focus_before = get("81", FOCUS, 2)
+            set_ctrl(AUTOFOCUS, b"\x00")
+            set_ctrl(FOCUS, struct.pack("<H", 0))
+        else:
+            if focus_before is not None:
+                set_ctrl(FOCUS, focus_before)
+                focus_before = None
+            set_ctrl(AUTOFOCUS, b"\x01")
     elif path == "/api/preset/save":
         p = load_presets()
         s = state()
@@ -233,17 +442,30 @@ def handle(path, body):
                                 "tilt": s["target"][1] if s["target"] else s["tilt"],
                                 "zoom": s["zoom"], "roll": s["roll"]}
         save_presets(p)
+        drop_thumb(body["slot"])   # the old picture shows the old shot; the app sends a new one
+    elif path == "/api/preset/thumb":
+        # A small JPEG of the shot, taken by the app or the panel just after saving it.
+        slot = int(body["slot"])
+        jpeg = base64.b64decode(body["jpeg"], validate=True)
+        if str(slot) not in load_presets():
+            raise CameraError("empty preset")
+        if not jpeg.startswith(b"\xff\xd8") or len(jpeg) > 48000:
+            raise ValueError("not a small JPEG")
+        os.makedirs(SHOTS_DIR, exist_ok=True)
+        tmp = thumb_file(slot) + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(jpeg)
+        os.replace(tmp, thumb_file(slot))
+    elif path == "/api/preset/delete":
+        p = load_presets()
+        p.pop(str(body["slot"]), None)
+        save_presets(p)
+        drop_thumb(body["slot"])
     elif path == "/api/preset/recall":
         p = load_presets().get(str(body["slot"]))
         if not p:
             raise CameraError("empty preset")
-        cur = gimbal.target or gimbal.position()
-        if (p["pan"] > 90) != (cur[0] > 90):
-            raise CameraError("that preset was saved while " + ("selfie" if p["pan"] > 90 else "front-facing")
-                              + "; flip the camera to that side first")
-        set_ctrl(ZOOM, struct.pack("<H", round(p["zoom"] * 100)))
-        set_ctrl(ROLL, struct.pack("<h", int(p["roll"])))
-        gimbal.goto(p["pan"], p["tilt"])
+        gimbal.travel(p["pan"], p["tilt"], p["zoom"], p["roll"])
     else:
         raise KeyError(path)
     return state()
@@ -269,19 +491,68 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(503, {"connected": False, "error": str(e)})
 
+    def _local(self):
+        """Only this Mac's own app and panel may talk to us, not any web page that's open.
+        Host blocks DNS rebinding; Origin blocks other sites posting to localhost."""
+        local = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") not in local or (origin and origin not in {"http://" + h for h in local}):
+            self._send(403, {"error": "forbidden"})
+            return False
+        return True
+
     def do_GET(self):
+        if not self._local():
+            return
         if self.path in ("/", "/index.html"):
             with open(os.path.join(HERE, "panel.html"), "rb") as f:
                 return self._send(200, f.read(), "text/html; charset=utf-8")
+        m = re.fullmatch(r"/shots/(\d)\.jpg(\?v=\d+)?", self.path)
+        if m:
+            try:
+                with open(thumb_file(m.group(1)), "rb") as f:
+                    return self._send(200, f.read(), "image/jpeg")
+            except OSError:
+                return self._send(404, {"error": "no picture"})
+        if self.path != "/api/state":   # everything that moves the camera is POST-only
+            return self._send(405, {"error": "use POST"})
         self._api({})
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(n) or b"{}")
+        # Read the body even when refusing it: answering with it unread makes the socket
+        # close with a reset, and the client sees an error instead of our status.
+        raw = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 65536))
+        if not self._local():
+            return
+        # Requiring JSON means a cross-site page can't send this without a CORS preflight,
+        # which we never approve.
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+            return self._send(415, {"error": "send JSON"})
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            return self._send(400, {"error": "bad JSON"})
         self._api(body)
 
 
+def exit_with_parent(parent):
+    """Exit when the app that started us goes away (quit, crash or force-quit), so a held
+    gimbal position isn't re-sent forever by an orphaned server."""
+    def watch():
+        while True:
+            time.sleep(1)
+            if os.getppid() != parent:
+                os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
+
+
 if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--parent", type=int, help="exit when this process (the app) exits")
+    args = ap.parse_args()
+    if args.parent:
+        exit_with_parent(args.parent)
     if not os.path.exists(UVCCTL):
         raise SystemExit("uvcctl helper missing; build it with: clang -O2 -o uvcctl uvcctl.c "
                          "-framework IOKit -framework CoreFoundation")
