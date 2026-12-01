@@ -13,6 +13,7 @@ receiving it, so a background thread re-sends the target ~6x/second while
 
 import json
 import os
+import select
 import struct
 import subprocess
 import threading
@@ -20,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-UVCCTL = os.path.join(HERE, "uvcctl")
+UVCCTL = os.environ.get("POCKET3_UVCCTL", os.path.join(HERE, "uvcctl"))   # tests swap in a fake
 # Presets live outside the code folder (which may be inside the signed app bundle).
 DATA_DIR = os.environ.get("POCKET3_DATA",
                           os.path.expanduser("~/Library/Application Support/Pocket3Bar"))
@@ -37,6 +38,12 @@ PAN_LIMITS = {"front": (-35, 40), "selfie": (145, 215)}
 GLIDE_TIMEOUT = 0.5   # s: a glide speed lapses (eases to a stop) if the page stops renewing it
 GLIDE_EASE = 0.25     # s: time constant for easing between speeds
 
+# What Pocket3Bar was tested against. None of the camera's webcam behaviour is documented
+# by DJI, so if a firmware update changes the USB release number or the control ranges,
+# the menu says so instead of quietly misbehaving. Add a release here once it's tested.
+TESTED_FIRMWARE = {"0504"}   # USB bcdDevice, as `uvcctl info` prints it
+TESTED_RANGES = {"pan": [-35.0, 215.0], "tilt": [-90.0, 90.0], "zoom": [1.0, 4.0], "roll": [-30, 30]}
+
 _lock = threading.Lock()
 
 
@@ -44,12 +51,45 @@ class CameraError(Exception):
     pass
 
 
+HELPER_TIMEOUT = 3   # s: a helper that takes longer is restarted
+_helper = None   # a long-running `uvcctl serve`: one request per line, one reply per line
+
+
+def _stop_helper():
+    global _helper
+    if _helper:
+        _helper.kill()
+        _helper.wait()
+        for pipe in (_helper.stdin, _helper.stdout):
+            try:
+                pipe.close()
+            except OSError:   # the write side may still hold unflushed bytes for a dead helper
+                pass
+        _helper = None
+
+
 def _run(*args):
+    """Send one request to the uvcctl helper. Tracking sends ~25 a second, so the helper
+    stays running instead of starting a process (and finding the camera) for each one."""
+    global _helper
     with _lock:
-        r = subprocess.run([UVCCTL, *map(str, args)], capture_output=True, text=True, timeout=3)
-    out = r.stdout.strip()
-    if r.returncode != 0 or out.startswith("ERR"):
-        raise CameraError(out or r.stderr.strip() or "camera not responding")
+        if _helper is None or _helper.poll() is not None:
+            _stop_helper()
+            _helper = subprocess.Popen([UVCCTL, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       text=True, bufsize=1)
+        try:
+            _helper.stdin.write(" ".join(map(str, args)) + "\n")
+            _helper.stdin.flush()
+            if not select.select([_helper.stdout], [], [], HELPER_TIMEOUT)[0]:
+                raise TimeoutError
+            out = _helper.stdout.readline().strip()
+            if not out and _helper.poll() is not None:
+                raise BrokenPipeError
+        except (OSError, TimeoutError):
+            _stop_helper()   # hung or died: start a fresh one next time
+            raise CameraError("camera not responding")
+    if out.startswith("ERR"):
+        raise CameraError(out[4:] or "camera not responding")
     return bytes.fromhex(out)
 
 
@@ -74,6 +114,17 @@ def read_ranges():
     }
 
 
+def untested(firmware, ranges):
+    """A warning if this camera doesn't look like the one Pocket3Bar was tested with."""
+    if ranges != TESTED_RANGES:
+        return ("The camera reports different control ranges than Pocket3Bar was tested with "
+                "(a firmware update?). Moves may not behave as expected.")
+    if firmware not in TESTED_FIRMWARE:
+        return (f"Camera firmware {firmware} hasn't been tested with Pocket3Bar. "
+                "If something misbehaves, that's the likely reason.")
+    return None
+
+
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
@@ -81,6 +132,8 @@ def clamp(v, lo, hi):
 class Gimbal:
     def __init__(self):
         self.ranges = None
+        self.firmware = None
+        self.warning = None   # set when the camera differs from the tested one
         self.target = None   # (pan, tilt) degrees, or None when released
         self.hold = False
         # Glide mode (face tracking): the page sends a speed; the loop eases toward it
@@ -92,7 +145,9 @@ class Gimbal:
 
     def ensure(self):
         if self.ranges is None:
-            self.ranges = read_ranges()
+            ranges, firmware = read_ranges(), _run("info").hex()   # both, or retry next time
+            self.firmware, self.warning = firmware, untested(firmware, ranges)
+            self.ranges = ranges
 
     def position(self):
         p, t = struct.unpack("<ii", get("81", PANTILT, 8))
@@ -193,6 +248,8 @@ def state():
         "facing": "selfie" if pan > 90 else "front",
         "target": [round(x, 2) for x in gimbal.target] if gimbal.target else None,
         "ranges": gimbal.ranges,
+        "firmware": gimbal.firmware,
+        "warning": gimbal.warning,
         "presets": load_presets(),
     }
 
@@ -269,19 +326,59 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(503, {"connected": False, "error": str(e)})
 
+    def _local(self):
+        """Only this Mac's own app and panel may talk to us, not any web page that's open.
+        Host blocks DNS rebinding; Origin blocks other sites posting to localhost."""
+        local = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") not in local or (origin and origin not in {"http://" + h for h in local}):
+            self._send(403, {"error": "forbidden"})
+            return False
+        return True
+
     def do_GET(self):
+        if not self._local():
+            return
         if self.path in ("/", "/index.html"):
             with open(os.path.join(HERE, "panel.html"), "rb") as f:
                 return self._send(200, f.read(), "text/html; charset=utf-8")
+        if self.path != "/api/state":   # everything that moves the camera is POST-only
+            return self._send(405, {"error": "use POST"})
         self._api({})
 
     def do_POST(self):
+        if not self._local():
+            return
+        # Requiring JSON means a cross-site page can't send this without a CORS preflight,
+        # which we never approve.
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+            return self._send(415, {"error": "send JSON"})
         n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(n) or b"{}")
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            return self._send(400, {"error": "bad JSON"})
         self._api(body)
 
 
+def exit_with_parent(parent):
+    """Exit when the app that started us goes away (quit, crash or force-quit), so a held
+    gimbal position isn't re-sent forever by an orphaned server."""
+    def watch():
+        while True:
+            time.sleep(1)
+            if os.getppid() != parent:
+                os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
+
+
 if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--parent", type=int, help="exit when this process (the app) exits")
+    args = ap.parse_args()
+    if args.parent:
+        exit_with_parent(args.parent)
     if not os.path.exists(UVCCTL):
         raise SystemExit("uvcctl helper missing; build it with: clang -O2 -o uvcctl uvcctl.c "
                          "-framework IOKit -framework CoreFoundation")
